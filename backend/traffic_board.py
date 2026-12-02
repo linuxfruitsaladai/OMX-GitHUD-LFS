@@ -9,7 +9,7 @@ analysis, and per-repo cards with referring sites, stars and issues/PRs.
 Security model (deliberate):
   - The token lives ONLY in this process and is sent ONLY to api.github.com.
   - The token is NEVER written into report.html — only aggregated numbers are.
-  - stdlib only: no requests/rich, no pip install, no telemetry, no CDN.
+  - stdlib only: zero third-party packages, zero telemetry, zero CDN.
   - Charts are inline SVG drawn by vanilla JS, so the report works fully offline.
 
 Use a fine-grained PAT, scoped to the repos you want, "Administration: read",

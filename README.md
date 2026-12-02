@@ -112,7 +112,8 @@ omarchy plugin add https://github.com/linuxfruitsaladai/OMX-GitHUD-LFS.git --ena
 
 ### Local Development Install
 ```bash
-./install.sh
+omarchy plugin add . --enable
+omarchy bar put linuxfruitsaladai.omx-githud-lfs --section right
 ```
 
 ### Keyboard Shortcuts & Bar Actions
@@ -133,8 +134,6 @@ omarchy plugin add https://github.com/linuxfruitsaladai/OMX-GitHUD-LFS.git --ena
 
 ```bash
 omarchy plugin remove linuxfruitsaladai.omx-githud-lfs
-# or for a local install:
-./uninstall.sh
 ```
 
 Your local Git repositories, global `~/.gitconfig`, `gh` CLI authentication, `~/.local/state/omarchy/gh-actions/`, and `~/gh-traffic/` exports are preserved unless removed manually.

@@ -1,0 +1,179 @@
+{
+  "schemaVersion": 1,
+  "id": "linuxfruitsaladai.omx-githud-lfs",
+  "name": "OMX-GitHUD-LFS",
+  "version": "1.0.0",
+  "author": "LinuxFruitSalad-HAZK",
+  "license": "MIT",
+  "description": "Unified Git & GitHub command HUD combining activity heatmaps, queues, inbox, GitHub Actions CI, 14-day traffic analytics, and local Git/LFS repo management — tossed with LinuxFruitSalad-HAZK's animated Bayer-dithered PixelField and smooth auto-expanding vertical & horizontal layouts.",
+  "homepage": "https://github.com/linuxfruitsaladai/OMX-GitHUD-LFS",
+  "kinds": [
+    "bar-widget",
+    "service"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml",
+    "service": "Service.qml"
+  },
+  "barWidget": {
+    "displayName": "OMX-GitHUD-LFS",
+    "description": "Animated Git & GitHub HUD: heatmaps, queues, CI Actions, traffic board, and local Git/LFS ops with auto-expanding views.",
+    "category": "Development",
+    "aliases": [
+      "github",
+      "git",
+      "actions",
+      "traffic",
+      "ci",
+      "repos",
+      "lfs",
+      "hud",
+      "tracker"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "backgroundRefresh": false,
+      "syncGitIdentity": false,
+      "accounts": {},
+      "roots": "~",
+      "exclude": "",
+      "depth": 4,
+      "localRefreshSec": 300,
+      "autoFetchLocal": false,
+      "fetchIntervalSec": 900,
+      "inotifyEnabled": true,
+      "linkRemote": "origin",
+      "hosts": "",
+      "remoteTemplate": "",
+      "trustedLfsRepos": [],
+      "actionsPollSec": 20,
+      "autoWatchMine": true,
+      "actionsRepos": [],
+      "trafficRepoMode": "all",
+      "trafficSelectedRepos": [],
+      "trafficLightUser": "",
+      "trafficLightUsers": [],
+      "exportPrivate": false,
+      "autoExpandLayout": true,
+      "showWordmark": true,
+      "hideWhenQuiet": false
+    },
+    "schema": [
+      {
+        "key": "autoExpandLayout",
+        "type": "boolean",
+        "label": "Auto-expand HUD horizontally & vertically for active views",
+        "defaultValue": true
+      },
+      {
+        "key": "showWordmark",
+        "type": "boolean",
+        "label": "Show etched PixelField header wordmark",
+        "defaultValue": true
+      },
+      {
+        "key": "backgroundRefresh",
+        "type": "boolean",
+        "label": "Refresh GitHub queues & inbox in the background (5m)",
+        "defaultValue": false
+      },
+      {
+        "key": "syncGitIdentity",
+        "type": "boolean",
+        "label": "Sync global git user.name/email to active gh account",
+        "defaultValue": false
+      },
+      {
+        "key": "autoWatchMine",
+        "type": "boolean",
+        "label": "Automatically watch GitHub Actions runs you start",
+        "defaultValue": true
+      },
+      {
+        "key": "actionsPollSec",
+        "type": "integer",
+        "label": "GitHub Actions check interval while runs are active (seconds)",
+        "min": 10,
+        "max": 300,
+        "step": 5,
+        "defaultValue": 20
+      },
+      {
+        "key": "roots",
+        "type": "string",
+        "label": "Local folders to scan (comma separated)",
+        "defaultValue": "~"
+      },
+      {
+        "key": "exclude",
+        "type": "string",
+        "label": "Local folders to skip (comma separated)",
+        "defaultValue": ""
+      },
+      {
+        "key": "depth",
+        "type": "integer",
+        "label": "Local folder scan depth",
+        "min": 1,
+        "max": 8,
+        "step": 1,
+        "defaultValue": 4
+      },
+      {
+        "key": "inotifyEnabled",
+        "type": "boolean",
+        "label": "Watch local git folders automatically for changes",
+        "defaultValue": true
+      },
+      {
+        "key": "localRefreshSec",
+        "type": "integer",
+        "label": "Rescan local repos every (seconds)",
+        "min": 30,
+        "max": 3600,
+        "step": 30,
+        "defaultValue": 300
+      },
+      {
+        "key": "autoFetchLocal",
+        "type": "boolean",
+        "label": "Background git fetch on local repos (uses network)",
+        "defaultValue": false
+      },
+      {
+        "key": "fetchIntervalSec",
+        "type": "integer",
+        "label": "Background local remote fetch every (seconds)",
+        "min": 300,
+        "max": 86400,
+        "step": 300,
+        "defaultValue": 900
+      },
+      {
+        "key": "linkRemote",
+        "type": "string",
+        "label": "Preferred remote for web links",
+        "defaultValue": "origin"
+      },
+      {
+        "key": "hosts",
+        "type": "string",
+        "label": "Web host overrides (ssh=web type, comma separated)",
+        "defaultValue": ""
+      },
+      {
+        "key": "remoteTemplate",
+        "type": "string",
+        "label": "Remote template for local-only repos ({name} = folder)",
+        "defaultValue": ""
+      },
+      {
+        "key": "hideWhenQuiet",
+        "type": "boolean",
+        "label": "Dim bar widget when everything is quiet",
+        "defaultValue": false
+      }
+    ]
+  }
+}

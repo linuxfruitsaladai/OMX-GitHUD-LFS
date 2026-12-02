@@ -1,12 +1,12 @@
+<p align="center">
+  <img src="assets/githud-banner.png" alt="OMX-GitHUD-LFS pixel-art banner" width="100%" />
+</p>
+
 <h1 align="center">🥗⚡ OMX-GitHUD-LFS</h1>
 
 <p align="center">
   <b>Your entire Git &amp; GitHub universe in one living, auto-expanding Bayer-dithered Omarchy HUD.</b><br />
   <sub>An animated bar widget &amp; service plugin (<code>linuxfruitsaladai.omx-githud-lfs</code>) for <a href="https://omarchy.org/">Omarchy</a> combining 5 Git/GitHub workflows, freshly tossed by <b>LinuxFruitSalad-HAZK</b>.</sub>
-</p>
-
-<p align="center">
-  <img src="preview.png" alt="OMX-GitHUD-LFS animated HUD preview" width="820" />
 </p>
 
 ---
@@ -21,6 +21,34 @@ diet      = "1px-per-cell Canvas backdrop + 0% CPU when panel closed or fullscre
 engines   = ["GitHub Queues & Inbox", "Actions CI", "14d Traffic Board", "Local Git + LFS"]
 themes    = "All 22+ Omarchy stock palettes + live Commons.Color & colors.toml sync"
 ```
+
+---
+
+## Showcase
+
+### 1. Living Bayer Backdrop, Etched `OMX·GITHUD` & 53-Week Heatmap
+Diagonal wave reveal across the 53-week contribution heatmap with breathing shimmer, interactive pointer glow, shockwave ripples, and the etched `OMX·GITHUD` wordmark.
+
+![Overview HUD, Bayer PixelField, and animated 53-week heatmap](assets/demo-overview-heatmap.gif)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/demo-expand-tabs.gif" alt="Auto-expanding tabs across Overview, Actions CI, 14-day Traffic matrix, and Local Git + LFS inspector" width="100%" />
+      <br />
+      <sub><b>2. Auto-Expanding Tabs: Actions CI, Traffic &amp; Local Git</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/demo-themes.gif" alt="Live Omarchy theme palette synchronization across 22+ themes" width="100%" />
+      <br />
+      <sub><b>3. Live Sync Across 22+ Omarchy Themes</b></sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="preview.png" alt="OMX-GitHUD-LFS full panel preview" width="780" />
+</p>
 
 ---
 

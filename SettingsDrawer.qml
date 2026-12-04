@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import qs.Commons as Commons
 import qs.Ui as Ui
+import "Model.js" as Model
 
 // Smooth Animated Account & HUD Settings Drawer
 Rectangle {
@@ -24,6 +25,21 @@ Rectangle {
   readonly property var gitId: service ? service.gitIdentity : ({ name: "", email: "" })
   readonly property string expectedEmail: service ? service.expectedEmail(login, accountStyle.email || "") : ""
   readonly property bool gitMatches: !!login && gitId.name === login && (!expectedEmail || gitId.email === expectedEmail)
+  readonly property real density: service ? service.densityScale : 1
+  readonly property string paletteName: service ? service.pixelPalette : ""
+  readonly property var palettes: Model.paletteNames()
+
+  function cyclePalette(step) {
+    if (!root.service) return
+    var list = root.palettes
+    var idx = Math.max(0, list.indexOf(root.paletteName))
+    var next = list[(idx + step + list.length) % list.length]
+    root.saveSettings({ pixelPalette: next })
+  }
+
+  function paletteLabel(name) {
+    return name || strings.t("settings.paletteAuto")
+  }
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -160,6 +176,131 @@ Rectangle {
         text: strings.t("settings.autoFetch")
         onClicked: if (root.service) root.saveSettings({ autoFetchLocal: !root.service.autoFetchLocal })
       }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        selected: root.service ? root.service.setting("barSparkline", true) !== false : true
+        text: strings.t("settings.barSparkline")
+        onClicked: if (root.service) root.saveSettings({ barSparkline: !(root.service.setting("barSparkline", true) !== false) })
+      }
+    }
+
+    // Density, contrast & pixel palette
+    Flow {
+      Layout.fillWidth: true
+      spacing: Commons.Style.space(6)
+
+      PlainText {
+        height: Commons.Style.space(26)
+        verticalAlignment: Text.AlignVCenter
+        color: root.muted
+        font.pixelSize: Commons.Style.space(11)
+        text: strings.t("settings.density") + ": " + Math.round(root.density * 100) + "%"
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        text: "A−"
+        tooltipText: strings.t("settings.densityDown")
+        onClicked: if (root.service) root.saveSettings({ densityScale: Model.nextScale(root.density, -0.05) })
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        text: "A+"
+        tooltipText: strings.t("settings.densityUp")
+        onClicked: if (root.service) root.saveSettings({ densityScale: Model.nextScale(root.density, 0.05) })
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        selected: root.service ? root.service.highContrast : false
+        text: strings.t("settings.highContrast")
+        onClicked: if (root.service) root.saveSettings({ highContrast: !root.service.highContrast })
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        text: "◀"
+        tooltipText: strings.t("settings.palette")
+        onClicked: root.cyclePalette(-1)
+      }
+      PlainText {
+        height: Commons.Style.space(26)
+        verticalAlignment: Text.AlignVCenter
+        font.pixelSize: Commons.Style.space(11)
+        color: root.accent
+        text: strings.t("settings.palette") + ": " + root.paletteLabel(root.paletteName)
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        text: "▶"
+        tooltipText: strings.t("settings.palette")
+        onClicked: root.cyclePalette(1)
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        selected: root.service ? root.service.weeklyGoal > 0 : false
+        text: strings.t("settings.weeklyGoal") + ": " + (root.service ? root.service.weeklyGoal : 0)
+        onClicked: {
+          if (!root.service) return
+          var goals = [0, 7, 14, 21, 30, 50]
+          var idx = Math.max(0, goals.indexOf(root.service.weeklyGoal))
+          root.saveSettings({ weeklyGoal: goals[(idx + 1) % goals.length] })
+        }
+      }
+    }
+
+    // Quiet hours and per-kind notification switches
+    Flow {
+      Layout.fillWidth: true
+      spacing: Commons.Style.space(6)
+
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        selected: root.service ? root.service.quietHoursEnabled : false
+        text: strings.t("settings.quiet")
+        onClicked: if (root.service) root.saveSettings({ quietHoursEnabled: !root.service.quietHoursEnabled })
+      }
+      Ui.TextField {
+        id: quietStartInput
+        visible: root.service ? root.service.quietHoursEnabled : false
+        implicitWidth: Commons.Style.space(84)
+        text: root.service ? root.service.quietStart : "22:00"
+        placeholderText: strings.t("settings.quietStart")
+        onEditingFinished: if (root.service && Model.parseClock(text) >= 0) root.saveSettings({ quietStart: text.trim() })
+      }
+      Ui.TextField {
+        id: quietEndInput
+        visible: root.service ? root.service.quietHoursEnabled : false
+        implicitWidth: Commons.Style.space(84)
+        text: root.service ? root.service.quietEnd : "07:00"
+        placeholderText: strings.t("settings.quietEnd")
+        onEditingFinished: if (root.service && Model.parseClock(text) >= 0) root.saveSettings({ quietEnd: text.trim() })
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        selected: root.service ? root.service.notifyReview : true
+        text: strings.t("settings.notifyReview")
+        onClicked: if (root.service) root.saveSettings({ notifyReview: !root.service.notifyReview })
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        selected: root.service ? root.service.notifyCi : true
+        text: strings.t("settings.notifyCi")
+        onClicked: if (root.service) root.saveSettings({ notifyCi: !root.service.notifyCi })
+      }
+      Ui.Button {
+        foreground: root.ink; accent: root.accent; bordered: true
+        selected: root.service ? root.service.notifyTraffic : true
+        text: strings.t("settings.notifyTraffic")
+        onClicked: if (root.service) root.saveSettings({ notifyTraffic: !root.service.notifyTraffic })
+      }
+    }
+
+    PlainText {
+      visible: root.service ? root.service.quietHoursEnabled : false
+      Layout.fillWidth: true
+      wrapMode: Text.WordWrap
+      elide: Text.ElideNone
+      color: root.muted
+      font.pixelSize: Commons.Style.space(10)
+      text: strings.t("settings.quietHint")
     }
   }
 }

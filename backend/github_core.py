@@ -52,9 +52,52 @@ query Activity {
         weeks { contributionDays { date contributionCount contributionLevel } }
       }
     }
+    pinnedItems(first: 6, types: [REPOSITORY]) {
+      nodes {
+        ... on Repository {
+          nameWithOwner url description isPrivate isFork stargazerCount
+          primaryLanguage { name }
+        }
+      }
+    }
     repositories(first: 25, orderBy: {field: PUSHED_AT, direction: DESC},
                  affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], isArchived: false) {
-      nodes { nameWithOwner url isPrivate isFork stargazerCount primaryLanguage { name } }
+      nodes {
+        nameWithOwner url isPrivate isFork stargazerCount primaryLanguage { name }
+        latestRelease { name tagName publishedAt url isPrerelease }
+      }
+    }
+  }
+}
+"""
+
+DETAIL_QUERY = """
+query Detail($owner: String!, $repo: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    issueOrPullRequest(number: $number) {
+      __typename
+      ... on Issue {
+        title url number state createdAt updatedAt bodyText
+        comments { totalCount }
+        labels(first: 12) { nodes { name color } }
+        assignees(first: 6) { nodes { login } }
+        milestone { title dueOn }
+      }
+      ... on PullRequest {
+        title url number state isDraft mergeable mergeStateStatus reviewDecision
+        additions deletions changedFiles createdAt updatedAt bodyText
+        headRefName baseRefName
+        comments { totalCount }
+        labels(first: 12) { nodes { name color } }
+        assignees(first: 6) { nodes { login } }
+        reviews(first: 12) { nodes { author { login } state submittedAt } }
+        commitCount: commits { totalCount }
+        lastCommit: commits(last: 1) { nodes { commit {
+          oid
+          statusCheckRollup { state }
+        } } }
+      }
     }
   }
 }
@@ -127,8 +170,12 @@ query QuickSearch($repos: String!, $issues: String!, $pulls: String!) {
 """ + ISSUE_SEARCH_FIELDS + REPO_SEARCH_FIELDS
 
 REPO_REFERENCE = re.compile(r"([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})(?:#([1-9][0-9]{0,9}))?")
+REPO_SLUG = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 THREAD_ID = re.compile(r"[1-9][0-9]{0,19}")
 INBOX_METHODS = {"read": "PATCH", "done": "DELETE"}
+RUN_METHODS = {"rerun-failed-jobs": "rerun-failed-jobs", "rerun": "rerun", "cancel": "cancel"}
+MAX_LOG_LINES = 40
+MAX_LOG_CHARS = 500
 LEVELS = {
     "NONE": 0,
     "FIRST_QUARTILE": 1,
@@ -205,6 +252,8 @@ def request(token, path, payload=None, *, method=None):
         raise FetchError("network") from error
     if len(data) > MAX_RESPONSE:
         raise FetchError("unavailable")
+    if not data:
+        return None
     try:
         return json.loads(data)
     except (ValueError, RecursionError) as error:
@@ -361,12 +410,16 @@ def calendar(collection):
     while counts.get(end, 0):
         streak += 1
         end -= timedelta(days=1)
+    anchor = max(counts)
+    recent = sum(counts.get(anchor - timedelta(days=offset), 0) for offset in range(7))
+    prior = sum(counts.get(anchor - timedelta(days=7 + offset), 0) for offset in range(7))
     return {
         "weeks": weeks,
         "total": integer(data.get("totalContributions")),
         "commits": integer(collection.get("totalCommitContributions")),
         "streak": streak,
         "longest": longest,
+        "comparison": {"recent": recent, "prior": prior, "delta": recent - prior},
     }
 
 
@@ -384,14 +437,44 @@ def activity(token, login):
     account = viewer(graphql(token, ACTIVITY_QUERY), login)
     repos = obj(account.get("repositories"))
     rows = []
+    releases = []
     for value in array(repos.get("nodes"), 25):
         repo = obj(value)
         url = github_url(repo.get("url"))
+        if not url:
+            continue
+        name = label(repo.get("nameWithOwner"), 120)
+        rows.append({
+            "title": name,
+            "url": url,
+            "detail": label(obj(repo.get("primaryLanguage")).get("name"), 30),
+            "stars": integer(repo.get("stargazerCount")),
+            "private": repo.get("isPrivate") is True,
+            "fork": repo.get("isFork") is True,
+        })
+        release = obj(repo.get("latestRelease"))
+        release_url = github_url(release.get("url"))
+        if release_url:
+            releases.append({
+                "repo": name,
+                "title": label(release.get("name") or release.get("tagName"), 120),
+                "tag": label(release.get("tagName"), 60),
+                "url": release_url,
+                "published": timestamp(release.get("publishedAt")),
+                "prerelease": release.get("isPrerelease") is True,
+            })
+    releases.sort(key=lambda item: item["published"], reverse=True)
+
+    pinned = []
+    for value in array(obj(account.get("pinnedItems")).get("nodes"), 6):
+        repo = obj(value)
+        url = github_url(repo.get("url"))
         if url:
-            rows.append({
+            pinned.append({
                 "title": label(repo.get("nameWithOwner"), 120),
                 "url": url,
-                "detail": label(obj(repo.get("primaryLanguage")).get("name"), 30),
+                "detail": label(repo.get("description"), 160)
+                or label(obj(repo.get("primaryLanguage")).get("name"), 30),
                 "stars": integer(repo.get("stargazerCount")),
                 "private": repo.get("isPrivate") is True,
                 "fork": repo.get("isFork") is True,
@@ -399,6 +482,8 @@ def activity(token, login):
     return {
         "calendar": calendar(obj(account.get("contributionsCollection"))),
         "sections": {"repos": section(rows, error="" if repos else "unavailable")},
+        "pinned": pinned,
+        "releases": releases[:8],
     }
 
 
@@ -633,6 +718,170 @@ def search_row(item):
     }
 
 
+def repo_slug(value):
+    if not isinstance(value, str) or not REPO_SLUG.fullmatch(value):
+        raise FetchError("unavailable")
+    owner, repository = value.split("/")
+    if owner in (".", "..") or repository in (".", ".."):
+        raise FetchError("unavailable")
+    return owner, repository
+
+
+def run_id(value):
+    if not isinstance(value, str) or not value.isdigit():
+        raise FetchError("unavailable")
+    number = int(value)
+    if number <= 0 or number > 2_147_483_647:
+        raise FetchError("unavailable")
+    return number
+
+
+def detail(token, login, slug, number):
+    owner, repository = repo_slug(slug)
+    item_number = run_id(str(number))
+    data = graphql(token, DETAIL_QUERY, {"owner": owner, "repo": repository, "number": item_number})
+    viewer(data, login)
+    item = obj(obj(data.get("repository")).get("issueOrPullRequest"))
+    if not item:
+        raise FetchError("notfound")
+    url = github_url(item.get("url"))
+    if not url:
+        raise FetchError("notfound")
+    kind = item.get("__typename")
+    labels = [
+        {"name": label(obj(value).get("name"), 40), "color": label(obj(value).get("color"), 8)}
+        for value in array(obj(item.get("labels")).get("nodes"), 12)
+    ]
+    assignees = [
+        label(obj(value).get("login"), 39)
+        for value in array(obj(item.get("assignees")).get("nodes"), 6)
+        if label(obj(value).get("login"), 39)
+    ]
+    milestone = obj(item.get("milestone"))
+    reviews = [
+        {
+            "author": label(obj(obj(value).get("author")).get("login"), 39),
+            "state": label(obj(value).get("state"), 30),
+            "at": timestamp(obj(value).get("submittedAt")),
+        }
+        for value in array(obj(item.get("reviews")).get("nodes"), 12)
+    ]
+    commits = obj(item.get("commitCount"))
+    commit_nodes = array(obj(item.get("lastCommit")).get("nodes"), 1)
+    commit = obj(obj(commit_nodes[0]).get("commit")) if commit_nodes else {}
+    checks = label(obj(commit.get("statusCheckRollup")).get("state"), 20)
+    raw = {
+        "repo": slug,
+        "number": item_number,
+        "kind": "pr" if kind == "PullRequest" else "issue",
+        "title": label(item.get("title")),
+        "url": url,
+        "state": label(item.get("state"), 20).lower(),
+        "body": label(item.get("bodyText"), 480),
+        "created": timestamp(item.get("createdAt")),
+        "updated": timestamp(item.get("updatedAt")),
+        "comments": integer(obj(item.get("comments")).get("totalCount")),
+        "labels": labels,
+        "assignees": assignees,
+        "milestone": {
+            "title": label(milestone.get("title"), 80),
+            "due": label(milestone.get("dueOn"), 20),
+        } if milestone else {},
+        "draft": item.get("isDraft") is True,
+        "mergeable": label(item.get("mergeable"), 20),
+        "mergeState": label(item.get("mergeStateStatus"), 20),
+        "review": label(item.get("reviewDecision"), 30),
+        "readiness": readiness(item, checks) if kind == "PullRequest" else "",
+        "checks": checks,
+        "reviews": reviews,
+        "additions": integer(item.get("additions")),
+        "deletions": integer(item.get("deletions")),
+        "files": integer(item.get("changedFiles")),
+        "commitCount": integer(commits.get("totalCount")),
+        "head": label(item.get("headRefName"), 120),
+        "base": label(item.get("baseRefName"), 120),
+    }
+    return {"login": login, "detail": raw}
+
+
+def run_control(token, login, slug, number, action):
+    if action not in RUN_METHODS:
+        raise FetchError("unavailable")
+    repo_slug(slug)
+    identifier = run_id(str(number))
+    if active_login(token).casefold() != login.casefold():
+        raise FetchError("accountChanged")
+    request(
+        token,
+        f"/repos/{slug}/actions/runs/{identifier}/{RUN_METHODS[action]}",
+        method="POST",
+    )
+    return {"login": login, "action": action, "repo": slug, "runId": identifier}
+
+
+def log_line(value):
+    text = str(value or "").replace("\t", "  ")
+    return "".join(
+        c for c in text[:MAX_LOG_CHARS] if unicodedata.category(c) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+    ).rstrip()
+
+
+def failed_logs(token, login, slug, number):
+    repo_slug(slug)
+    identifier = run_id(str(number))
+    if active_login(token).casefold() != login.casefold():
+        raise FetchError("accountChanged")
+    jobs = request(token, f"/repos/{slug}/actions/runs/{identifier}/jobs?per_page=100&filter=latest")
+    failed = ""
+    if isinstance(jobs, dict):
+        for value in array(jobs.get("jobs"), 100):
+            job = obj(value)
+            if job.get("conclusion") in ("failure", "timed_out", "cancelled"):
+                failed = label(job.get("name"), 140)
+                break
+
+    executable = shutil.which("gh") or str(Path.home() / ".local/share/mise/shims/gh")
+    lines = []
+    available = False
+    error = ""
+    if executable and Path(executable).exists():
+        try:
+            result = subprocess.run(
+                [executable, "run", "view", str(identifier), "--repo", slug, "--log-failed"],
+                cwd=Path.home(),
+                env={
+                    **os.environ,
+                    "GH_PROMPT_DISABLED": "1",
+                    "GH_NO_UPDATE_NOTIFIER": "1",
+                    "GH_REPO": slug,
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=20,
+                check=False,
+            )
+            text = result.stdout.decode("utf-8", "replace")
+            lines = [line for line in (log_line(raw) for raw in text.splitlines()) if line][-MAX_LOG_LINES:]
+            available = result.returncode == 0 and bool(lines)
+            if not available:
+                error = label(result.stderr.decode("utf-8", "replace"), 200) or "no failed step output"
+        except (OSError, subprocess.SubprocessError) as exc:
+            error = type(exc).__name__
+    else:
+        error = "gh CLI not found"
+    return {
+        "login": login,
+        "logs": {
+            "repo": slug,
+            "runId": identifier,
+            "job": failed,
+            "lines": lines,
+            "available": available,
+            "error": error,
+        },
+    }
+
+
 def attention(sections, overdue):
     rows = {}
     for source in ("pulls", "reviews"):
@@ -690,14 +939,28 @@ def fetch():
 def dispatch(args):
     if not args:
         return fetch()
-    if len(args) not in (3, 4) or not LOGIN.fullmatch(args[1]):
+    kind = args[0]
+    if kind in ("search", "triage"):
+        if len(args) not in (3, 4) or not LOGIN.fullmatch(args[1]):
+            raise FetchError("unavailable")
+        login = args[1]
+        values = args[2:]
+        if kind == "search" and len(values) == 1:
+            result = search(gh_token(), login, values[0])
+            return {"login": login, "result": result}
+        if kind == "triage" and len(values) == 2:
+            return triage(gh_token(), login, *values)
         raise FetchError("unavailable")
-    kind, login, *values = args
-    if kind == "search" and len(values) == 1:
-        result = search(gh_token(), login, values[0])
-        return {"login": login, "result": result}
-    if kind == "triage" and len(values) == 2:
-        return triage(gh_token(), login, *values)
+    if kind in ("detail", "logs", "run"):
+        if len(args) < 4 or not LOGIN.fullmatch(args[1]):
+            raise FetchError("unavailable")
+        login, slug, number = args[1], args[2], args[3]
+        if kind == "detail" and len(args) == 4:
+            return detail(gh_token(), login, slug, number)
+        if kind == "logs" and len(args) == 4:
+            return failed_logs(gh_token(), login, slug, number)
+        if kind == "run" and len(args) == 5:
+            return run_control(gh_token(), login, slug, number, args[4])
     raise FetchError("unavailable")
 
 

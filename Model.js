@@ -12,10 +12,12 @@ var SEEN_TTL_MS = 48 * 3600 * 1000;
 var MAX_RESPONSE_CHARS = 4 * 1024 * 1024;
 
 var TRAFFIC_STEPS = [1, 4, 16, 64];
+var TRAFFIC_WINDOWS = [14, 30, 90];
 var TOP_TRAFFIC_REPOS = 16;
 var MORE_TRAFFIC_REPOS = 36;
 var WARN_TRAFFIC_REQUESTS = 200;
 var TOP_REFERRERS = 5;
+var MAX_LOG_LINES = 60;
 var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 var DAY_MS = 86400000;
 
@@ -442,14 +444,53 @@ function sumList(list) {
 
 function trafficTrend(series) {
   if (!series || series.length < 14) return null;
-  var prior = sumList(series.slice(0, 7));
-  var recent = sumList(series.slice(7));
+  var prior = sumList(series.slice(-14, -7));
+  var recent = sumList(series.slice(-7));
   if (prior === 0) return null;
   return Math.round((recent - prior) * 100 / prior);
 }
 
+function trafficWindows() { return [14, 30, 90]; }
+
+function normalizeWindow(value) {
+  var n = Number(value);
+  return TRAFFIC_WINDOWS.indexOf(n) >= 0 ? n : 14;
+}
+
+function historyRows(snapshot) {
+  var out = [];
+  var src = snapshot && Array.isArray(snapshot.history) ? snapshot.history : [];
+  for (var i = 0; i < src.length; i++) {
+    var row = src[i] || {};
+    var day = String(row.date || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    out.push({ date: day, views: Math.max(0, Number(row.views) || 0), clones: Math.max(0, Number(row.clones) || 0) });
+  }
+  out.sort(function(a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+  return out;
+}
+
+function normalizeBudget(value) {
+  var b = value && typeof value === "object" ? value : {};
+  var limit = Math.max(0, Number(b.limit) || 0);
+  var remaining = Math.max(0, Number(b.remaining) || 0);
+  if (limit > 0 && remaining > limit) remaining = limit;
+  return {
+    limit: limit,
+    remaining: remaining,
+    used: Math.max(0, Number(b.used) || (limit ? limit - remaining : 0)),
+    reset: Math.max(0, Number(b.reset) || 0)
+  };
+}
+
+function budgetPct(budget) {
+  var b = normalizeBudget(budget);
+  if (b.limit <= 0) return 0;
+  return Math.max(0, Math.min(1, b.remaining / b.limit));
+}
+
 function requestsFor(count) {
-  return 3 * count + Math.floor(count / 100) + 2;
+  return 4 * count + Math.floor(count / 100) + 2;
 }
 
 function relTime(iso, now) {
@@ -494,15 +535,17 @@ function buildLightTraffic(snapshot, now) {
     repoCount: repos.length,
     repos: repos,
     barLabel: compactNum(stars),
+    budget: normalizeBudget(snapshot.budget),
     spike: false
   };
 }
 
-function buildTraffic(snapshot) {
+function buildTraffic(snapshot, windowDays) {
   if (!snapshot || snapshot.ok !== true || snapshot.light === true || !Array.isArray(snapshot.repos)) return null;
   var generated = new Date(snapshot.generated);
   if (isNaN(generated.getTime())) return null;
   var today = parseDay(isoDay(generated));
+  var window = normalizeWindow(windowDays);
 
   var last = null;
   snapshot.repos.forEach(function(r) {
@@ -516,13 +559,18 @@ function buildTraffic(snapshot) {
   if (last === null || last >= today) last = new Date(today.getTime() - DAY_MS);
 
   var days = [];
-  for (var i = 0; i < 14; i++) days.push(new Date(last.getTime() - (13 - i) * DAY_MS));
+  for (var i = 0; i < window; i++) days.push(new Date(last.getTime() - (window - 1 - i) * DAY_MS));
   var keys = days.map(isoDay);
+
+  // GitHub only exposes 14 days per repo. The persisted history file extends
+  // the chart to 30/90 days; per-repo heat strips stay on the live 14 days.
+  var repoKeys = keys.slice(-14);
+  var repoDays = days.slice(-14);
 
   function perDay(entries, field) {
     var m = {};
     (entries || []).forEach(function(e) { m[e.date] = Number(e[field]) || 0; });
-    return keys.map(function(k) { return m[k] || 0; });
+    return repoKeys.map(function(k) { return m[k] || 0; });
   }
 
   var repos = snapshot.repos.map(function(r) {
@@ -551,18 +599,38 @@ function buildTraffic(snapshot) {
 
   var dailyViews = keys.map(function(_, idx) { return sumList(repos.map(function(r) { return r.daily[idx]; })); });
   var dailyClones = keys.map(function(_, idx) { return sumList(repos.map(function(r) { return r.dailyClones[idx]; })); });
+  var dayLabels = days.map(dayLabel);
+
+  var history = historyRows(snapshot);
+  if (history.length >= 2) {
+    var hist = history.slice(-window);
+    dailyViews = hist.map(function(r) { return r.views; });
+    dailyClones = hist.map(function(r) { return r.clones; });
+    dayLabels = hist.map(function(r) { return dayLabel(parseDay(r.date)); });
+  } else if (window > 14) {
+    dailyViews = dailyViews.slice(-14);
+    dailyClones = dailyClones.slice(-14);
+    dayLabels = dayLabels.slice(-14);
+  }
 
   var refs = {};
+  var pathRefs = {};
   snapshot.repos.forEach(function(r) {
     (r.referrers || []).forEach(function(x) {
       var name = sanitizePlainText(x.referrer, 80);
       if (name) refs[name] = (refs[name] || 0) + (Number(x.count) || 0);
     });
+    (r.paths || []).forEach(function(x) {
+      var name = sanitizePlainText(x.path, 120);
+      if (name) pathRefs[name] = (pathRefs[name] || 0) + (Number(x.count) || 0);
+    });
   });
   var referrers = Object.keys(refs).map(function(k) { return { name: k, count: refs[k] }; });
   referrers.sort(function(a, b) { return (b.count - a.count) || (a.name < b.name ? -1 : 1); });
+  var paths = Object.keys(pathRefs).map(function(k) { return { name: k, count: pathRefs[k] }; });
+  paths.sort(function(a, b) { return (b.count - a.count) || (a.name < b.name ? -1 : 1); });
 
-  var prev = dailyViews.slice(0, 13).slice().sort(function(a, b) { return a - b; });
+  var prev = dailyViews.slice(-7, -1).slice().sort(function(a, b) { return a - b; });
   var median = prev.length ? prev[Math.floor(prev.length / 2)] : 0;
   var totalViews = sumList(dailyViews);
   var totalClones = sumList(dailyClones);
@@ -571,18 +639,23 @@ function buildTraffic(snapshot) {
     light: false,
     user: sanitizePlainText(snapshot.user, 64),
     repoCount: repos.length,
+    windowDays: window,
     views: totalViews,
     clones: totalClones,
     viewTrend: trafficTrend(dailyViews),
     cloneTrend: trafficTrend(dailyClones),
     dailyViews: dailyViews,
     dailyClones: dailyClones,
-    dayLabels: days.map(dayLabel),
+    dayLabels: dayLabels,
     maxDay: Math.max(1, Math.max.apply(null, dailyViews.concat(dailyClones))),
     repos: repos,
     referrers: referrers.slice(0, TOP_REFERRERS),
+    paths: paths.slice(0, TOP_REFERRERS),
+    history: history,
+    budget: normalizeBudget(snapshot.budget),
+    generated: generated.getTime(),
     skipped: Array.isArray(snapshot.skipped) ? snapshot.skipped : [],
-    spike: dailyViews[13] >= Math.max(20, median * 3),
+    spike: dailyViews.length > 0 && dailyViews[dailyViews.length - 1] >= Math.max(20, median * 3),
     barLabel: compactNum(totalViews)
   };
 }
@@ -701,5 +774,214 @@ function repoHeatCells(r) {
     lvl(r.ahead || 0),
     lvl(r.behind || 0),
     (r.conflicts || 0) > 0 || r.merging || r.error ? 4 : 0
+  ];
+}
+
+// ---------- Inspectors, run actions & log tails ----------
+
+// Extract owner/repo#number from a GitHub issue or pull URL.
+function rowReference(row) {
+  if (!row) return null;
+  var url = String(row.url || "");
+  var match = url.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/(?:issues|pull)\/([1-9][0-9]{0,9})$/);
+  var repo = "";
+  var number = 0;
+  if (match) {
+    repo = match[1] + "/" + match[2];
+    number = Number(match[3]);
+  } else if (row.number && validRepo(row.detail)) {
+    repo = row.detail;
+    number = Number(row.number);
+  }
+  if (!validRepo(repo) || !Number.isSafeInteger(number) || number <= 0) return null;
+  return { repo: repo, number: number, key: repo + "#" + number };
+}
+
+function detailHeading(detail) {
+  if (!detail) return "";
+  return (detail.kind === "pr" ? "PR" : "Issue") + " #" + detail.number + " · " + detail.repo;
+}
+
+function normalizeDetail(json) {
+  var raw = json && typeof json === "object" ? json.detail : null;
+  if (!raw || typeof raw !== "object") return null;
+  var repo = String(raw.repo || "");
+  var number = Number(raw.number);
+  if (!validRepo(repo) || !Number.isSafeInteger(number) || number <= 0) return null;
+  var url = safeGithubUrl(raw.url);
+  if (!url) return null;
+  function rows(list, map) {
+    var out = [];
+    var src = Array.isArray(list) ? list.slice(0, 16) : [];
+    for (var i = 0; i < src.length; i++) {
+      var item = map(src[i] || {});
+      if (item) out.push(item);
+    }
+    return out;
+  }
+  return {
+    repo: repo,
+    number: number,
+    kind: raw.kind === "pr" ? "pr" : "issue",
+    title: sanitizePlainText(raw.title, 240) || ("#" + number),
+    url: url,
+    state: sanitizePlainText(raw.state, 20).toLowerCase(),
+    body: sanitizePlainText(raw.body, 480),
+    created: stamp(raw.created),
+    updated: stamp(raw.updated),
+    comments: Number.isSafeInteger(raw.comments) ? raw.comments : 0,
+    labels: rows(raw.labels, function(x) {
+      var name = sanitizePlainText(x.name, 40);
+      if (!name) return null;
+      var color = /^[0-9A-Fa-f]{6}$/.test(String(x.color || "")) ? String(x.color) : "";
+      return { name: name, color: color };
+    }),
+    assignees: rows(raw.assignees, function(x) {
+      var name = sanitizePlainText(x, 39);
+      return name ? name : null;
+    }),
+    milestone: raw.milestone && sanitizePlainText(raw.milestone.title, 80)
+      ? { title: sanitizePlainText(raw.milestone.title, 80), due: sanitizePlainText(raw.milestone.due, 20) }
+      : null,
+    draft: raw.draft === true,
+    mergeable: sanitizePlainText(raw.mergeable, 20).toUpperCase(),
+    mergeState: sanitizePlainText(raw.mergeState, 20).toUpperCase(),
+    review: sanitizePlainText(raw.review, 30).toUpperCase(),
+    readiness: sanitizePlainText(raw.readiness, 30),
+    checks: sanitizePlainText(raw.checks, 20).toUpperCase(),
+    reviews: rows(raw.reviews, function(x) {
+      var author = sanitizePlainText(x.author, 39);
+      return author ? { author: author, state: sanitizePlainText(x.state, 30), at: stamp(x.at) } : null;
+    }),
+    additions: Number(raw.additions) || 0,
+    deletions: Number(raw.deletions) || 0,
+    files: Number(raw.files) || 0,
+    commitCount: Number(raw.commitCount) || 0,
+    head: sanitizePlainText(raw.head, 120),
+    base: sanitizePlainText(raw.base, 120)
+  };
+}
+
+function normalizeLogs(json) {
+  var raw = json && typeof json === "object" ? json.logs : null;
+  if (!raw || typeof raw !== "object") return null;
+  var repo = String(raw.repo || "");
+  var runId = Number(raw.runId);
+  if (!validRepo(repo) || !Number.isSafeInteger(runId) || runId <= 0) return null;
+  var lines = [];
+  var src = Array.isArray(raw.lines) ? raw.lines.slice(-MAX_LOG_LINES) : [];
+  for (var i = 0; i < src.length; i++) {
+    var line = sanitizePlainText(src[i], 400);
+    if (line) lines.push(line);
+  }
+  return {
+    repo: repo,
+    runId: runId,
+    key: repo + "#" + runId,
+    job: sanitizePlainText(raw.job, 140),
+    lines: lines,
+    available: raw.available === true && lines.length > 0,
+    error: sanitizePlainText(raw.error, 200)
+  };
+}
+
+function runActionLabel(action) {
+  return action === "cancel" ? "Cancel run" : (action === "rerun" ? "Rerun all jobs" : "Rerun failed jobs");
+}
+
+// ---------- Notifications: quiet hours ----------
+
+function parseClock(value) {
+  var m = String(value || "").trim().match(/^([0-9]{1,2}):([0-9]{2})$/);
+  if (!m) return -1;
+  var h = Number(m[1]);
+  var min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return -1;
+  return h * 60 + min;
+}
+
+function quietHoursActive(now, start, end) {
+  var from = parseClock(start);
+  var to = parseClock(end);
+  if (from < 0 || to < 0 || from === to) return false;
+  var d = now instanceof Date ? now : new Date(now || Date.now());
+  var minutes = d.getHours() * 60 + d.getMinutes();
+  if (from < to) return minutes >= from && minutes < to;
+  return minutes >= from || minutes < to;
+}
+
+// ---------- Overview goals & comparisons ----------
+
+function goalProgress(weekly, goal) {
+  var target = Math.max(0, Number(goal) || 0);
+  var done = weekly ? Math.max(0, Number(weekly.commits) || 0) : 0;
+  return {
+    target: target,
+    done: done,
+    remaining: Math.max(0, target - done),
+    pct: target > 0 ? Math.max(0, Math.min(1, done / target)) : 0,
+    met: target > 0 && done >= target
+  };
+}
+
+function compareDelta(recent, prior) {
+  var a = Number(recent) || 0;
+  var b = Number(prior) || 0;
+  if (b === 0) return { delta: a, pct: a > 0 ? 100 : 0 };
+  return { delta: a - b, pct: Math.round((a - b) * 100 / b) };
+}
+
+// ---------- Local Git batch operations ----------
+
+function batchTargets(repos, op) {
+  var list = repos || [];
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i];
+    if (!r || !r.path || !r.hasRemote || r.error) continue;
+    if (op === "pull") {
+      if (!canPullClean(r)) continue;
+    } else if (op === "fetch") {
+      if (!r.hasRemote) continue;
+    } else {
+      continue;
+    }
+    out.push(r.path);
+  }
+  return out;
+}
+
+// ---------- Stale snapshot cache ----------
+
+function staleAfter(loadedAt, now, ttlMs) {
+  var at = Number(loadedAt) || 0;
+  if (at <= 0) return true;
+  return (Number(now) || Date.now()) - at > Math.max(60000, Number(ttlMs) || 0);
+}
+
+function snapshotAge(loadedAt, now) {
+  var at = Number(loadedAt) || 0;
+  if (at <= 0) return "";
+  return ago(Math.max(0, (Number(now) || Date.now()) - at));
+}
+
+// ---------- Accessibility & density ----------
+
+function clampScale(value) {
+  var n = Number(value);
+  if (!isFinite(n)) return 1;
+  return Math.max(0.8, Math.min(1.3, Math.round(n * 100) / 100));
+}
+
+function nextScale(value, step) {
+  return clampScale(clampScale(value) + (Number(step) || 0.05));
+}
+
+function paletteNames() {
+  return [
+    "", "omx-base", "tokyo-night", "white", "catppuccin", "gruvbox", "matte-black",
+    "rose-pine", "catppuccin-latte", "ethereal", "everforest", "flexoki-light", "hackerman",
+    "kanagawa", "last-horizon", "lumon", "lupine", "miasma", "nord", "osaka-jade",
+    "retro-82", "ristretto", "solitude", "vantablack"
   ];
 }

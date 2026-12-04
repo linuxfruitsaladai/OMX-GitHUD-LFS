@@ -6,7 +6,9 @@ with foamy-github's per-repository Git LFS detection & trust safety model.
 
 Usage:
   local_git.py scan [--fetch] [--depth N] [--remote NAME] [--trusted-json JSON] [--host FROM=TO]... [--exclude PATH]... ROOT...
-  local_git.py act <commit|push|pull|merge|remote|abort|fetch> PATH [ARG1] [ARG2]
+  local_git.py act <commit|push|pull|pull-ff|merge|remote|abort|fetch|switch|create-branch|
+                    stash|stash-pop|stash-list|conflicts|resolve|lfs-track|lfs-migrate>
+                PATH [ARG1] [ARG2]
 """
 import functools
 import json
@@ -23,6 +25,8 @@ MAX_ATTR_BYTES = 131072
 HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(:\d+)?$")
 PATH_RE = re.compile(r"^[A-Za-z0-9._~/-]+$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
+PATTERN_RE = re.compile(r"^[A-Za-z0-9._/*?\[\]-]{1,160}$")
+REL_PATH_RE = re.compile(r"^[A-Za-z0-9._~/-]+$")
 REMOTE_RE = re.compile(
     r"^(?:https://[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9._~/-]+"
     r"|ssh://[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?/[A-Za-z0-9._~/-]+"
@@ -381,6 +385,8 @@ def inspect(path, fetch, prefer="origin", hosts=None, trusted_list=None):
         heads = git(path, env, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads").split()
         repo["branches"] = [clip(b, 80) for b in heads if b != repo["branch"]][:30]
         repo["merging"] = bool(git(path, env, "rev-parse", "-q", "--verify", "MERGE_HEAD").strip())
+        conflicted = git(path, env, "diff", "--name-only", "--diff-filter=U")
+        repo["conflictFiles"] = [clip(name, 140) for name in conflicted.splitlines() if name.strip()][:30]
         head = git(path, env, "rev-parse", "-q", "--verify", "HEAD").strip()
         repo["head"] = head if re.match(r"^[0-9a-f]{7,64}$", head) else ""
         repo["remotes"] = remotes(path, env, repo, prefer, hosts)
@@ -486,6 +492,45 @@ def run_action(action, path, arg="", into=""):
         return action_git(path, "remote", "add", "origin", url)
     if action == "abort":
         return action_git(path, "merge", "--abort")
+    if action == "switch":
+        if not valid_branch(arg) or arg.startswith("-"):
+            return False, "invalid branch name"
+        return action_git(path, "switch", arg)
+    if action == "create-branch":
+        if not valid_branch(arg) or arg.startswith("-"):
+            return False, "invalid branch name"
+        return action_git(path, "switch", "-c", arg)
+    if action == "stash":
+        args = ["stash", "push", "-u"]
+        if arg.strip():
+            args += ["-m", arg.strip()[:160]]
+        return action_git(path, *args)
+    if action == "stash-pop":
+        return action_git(path, "stash", "pop")
+    if action == "stash-list":
+        return action_git(path, "stash", "list")
+    if action == "conflicts":
+        ok, out = action_git(path, "diff", "--name-only", "--diff-filter=U")
+        return ok and bool(out.strip()), out or "No conflicted files"
+    if action == "resolve":
+        if not REL_PATH_RE.match(arg) or ".." in arg or arg.startswith("-"):
+            return False, "invalid file path"
+        if into not in ("ours", "theirs"):
+            return False, "choose ours or theirs"
+        ok, out = action_git(path, "checkout", "--" + into, "--", arg)
+        if not ok:
+            return ok, out
+        return action_git(path, "add", "--", arg)
+    if action == "lfs-track":
+        if not PATTERN_RE.match(arg) or arg.startswith("-"):
+            return False, "invalid LFS pattern (e.g. *.psd)"
+        return action_git(path, "lfs", "track", arg)
+    if action == "lfs-migrate":
+        if not PATTERN_RE.match(arg) or arg.startswith("-"):
+            return False, "invalid LFS pattern (e.g. *.psd)"
+        if into != "confirm":
+            return False, "LFS migrate rewrites history — confirm it explicitly"
+        return action_git(path, "lfs", "migrate", "import", "--include=" + arg, timeout=300)
     return False, "unknown action"
 
 

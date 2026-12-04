@@ -28,6 +28,17 @@ Ui.BarWidget {
   readonly property bool opened: popup.open
   property bool popoutSwitchClosing: false
 
+  // Last 14 days of traffic views rendered as a quiet footer sparkline behind
+  // the icon. Hidden in vertical bars and when the user turns it off.
+  readonly property var spark: (service && service.trafficView && service.trafficView.dailyViews)
+    ? service.trafficView.dailyViews.slice(-14) : []
+  readonly property real sparkMax: {
+    var m = 1
+    for (var i = 0; i < spark.length; i++) m = Math.max(m, Number(spark[i]) || 0)
+    return m
+  }
+  readonly property bool sparkVisible: spark.length > 1 && !root.vertical && setting("barSparkline", true) !== false
+
   function resolveService() {
     var host = root.bar && root.bar.shell ? root.bar.shell : null
     var found = host && typeof host.serviceFor === "function" ? host.serviceFor(root.moduleName) : null
@@ -43,7 +54,9 @@ Ui.BarWidget {
 
   function saveSettings(changes) {
     var entry = Object.assign({}, settings, { id: moduleName }, changes)
-    if (bar && bar.shell && bar.shell.updateEntryInline(moduleName, entry)) {
+    var shell = bar && bar.shell ? bar.shell : null
+    if (shell && typeof shell.updateEntryInline === "function"
+        && shell.updateEntryInline(moduleName, entry)) {
       settings = entry
     }
     pushSettings()
@@ -145,6 +158,29 @@ Ui.BarWidget {
     }
   }
 
+  // Quiet traffic sparkline along the bottom edge of the bar icon.
+  Row {
+    visible: root.sparkVisible
+    anchors.left: button.left
+    anchors.right: button.right
+    anchors.bottom: button.bottom
+    anchors.margins: Style.space(3)
+    height: Style.space(3)
+    spacing: 1
+
+    Repeater {
+      model: root.spark
+      Rectangle {
+        required property var modelData
+        width: Math.max(1, (parent.width - (root.spark.length - 1)) / root.spark.length)
+        height: Math.max(1, parent.height * (Math.max(0, Number(modelData) || 0) / root.sparkMax))
+        anchors.bottom: parent.bottom
+        radius: 0.5
+        color: Qt.alpha(Commons.Color.accent, 0.55)
+      }
+    }
+  }
+
   // Animated living status indicator dot (urgent / active CI / syncing)
   Rectangle {
     visible: !!(root.alertActive || root.isBusy || (root.service && root.service.activeActionsRuns.length > 0))
@@ -164,7 +200,7 @@ Ui.BarWidget {
     }
   }
 
-  ShellIpc {
+  Commons.ShellIpc {
     target: root.moduleName
     function open(): void { root.open() }
     function close(): void { root.close() }

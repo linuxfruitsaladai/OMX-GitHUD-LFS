@@ -18,8 +18,10 @@ Item {
 
   readonly property string stateHome: Quickshell.env("HOME") + "/.local/state"
   property string themeName: ""
-  property var palette: Model.resolvePalette(
-    themeName,
+  // Explicit palette override from HUD settings; empty follows the Omarchy theme.
+  property string paletteName: ""
+  property var paletteData: Model.resolvePalette(
+    paletteName || themeName,
     Commons.Color.background,
     Commons.Color.accent,
     Commons.Color.foreground,
@@ -84,8 +86,8 @@ Item {
   }
 
   function refreshPalette() {
-    root.palette = Model.resolvePalette(
-      themeName,
+    root.paletteData = Model.resolvePalette(
+      paletteName || themeName,
       Commons.Color.background,
       Commons.Color.accent,
       Commons.Color.foreground,
@@ -96,6 +98,7 @@ Item {
   }
 
   onThemeNameChanged: refreshPalette()
+  onPaletteNameChanged: refreshPalette()
   Connections {
     target: Commons.Color
     function onBackgroundChanged() { root.refreshPalette() }
@@ -303,7 +306,7 @@ Item {
       var vNoise = root.valueNoise
       var sLut = root.sinLut
       var sLutMask = Model.SIN_LUT_SIZE - 1
-      var cssTable = root.palette.css
+      var cssTable = root.paletteData.css
       var tSec = Style.reduceMotion ? 0 : root.frameTSec
 
       // Pass 1: sparse outer-vignette & top header shimmer
@@ -443,7 +446,7 @@ Item {
 
       var S = Model.WORDMARK_SUBCELL
       var pixels = root.wordmarkPixels
-      var cssTable = root.palette.solidCss
+      var cssTable = root.paletteData.solidCss
       var sLut = root.sinLut
       var sLutMask = Model.SIN_LUT_SIZE - 1
       var reduce = Style.reduceMotion

@@ -63,11 +63,11 @@ Item {
 
   Timer {
     id: pulseTimer
-    interval: 50
+    interval: 33
     repeat: true
     running: root.active && !Style.reduceMotion && root.weekCount > 0
     onTriggered: {
-      root.shimmerPhase = (root.shimmerPhase + 0.032) % 1.0
+      root.shimmerPhase = (root.shimmerPhase + 0.021) % 1.0
       heatCanvas.requestPaint()
     }
   }

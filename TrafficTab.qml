@@ -26,8 +26,17 @@ Item {
   property int shownCount: Model.TOP_TRAFFIC_REPOS
   property int hoverDay: -1
   property int hoverRow: -1
-  property real chartReveal: active ? 1.0 : 0.0
+  property real chartReveal: 0.0
   property real pulsePhase: 0.0
+
+  function playReveal() {
+    if (Commons.Style.reduceMotion) {
+      chartReveal = 1.0
+      chartCanvas.requestPaint()
+      return
+    }
+    chartRevealAnim.restart()
+  }
 
   readonly property var view: service ? service.trafficView : null
   readonly property bool isLight: service ? service.trafficMode === "light" : false
@@ -36,26 +45,38 @@ Item {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  Behavior on chartReveal {
-    NumberAnimation { duration: Commons.Style.duration(360); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+  NumberAnimation {
+    id: chartRevealAnim
+    target: root
+    property: "chartReveal"
+    from: 0.0
+    to: 1.0
+    duration: Commons.Style.duration(360)
+    easing.type: Easing.Bezier
+    easing.bezierCurve: Commons.Style.easeOut
+    onStopped: chartCanvas.requestPaint()
   }
 
   onViewChanged: {
-    if (!Commons.Style.reduceMotion && active) {
-      chartReveal = 0.0
-      chartReveal = 1.0
-    }
+    if (active) playReveal()
     chartCanvas.requestPaint()
   }
   onHoverDayChanged: chartCanvas.requestPaint()
-  onActiveChanged: if (active) chartCanvas.requestPaint()
+  onActiveChanged: {
+    if (active) playReveal()
+    chartCanvas.requestPaint()
+  }
+  // Canvas does not repaint on property changes by itself, and the pulse timer
+  // is off in light mode, so drive the reveal from its own value changes.
+  onChartRevealChanged: chartCanvas.requestPaint()
+  Component.onCompleted: if (active) playReveal()
 
   Timer {
-    interval: 60
+    interval: 33
     repeat: true
     running: root.active && !Commons.Style.reduceMotion && !!root.view && !root.isLight
     onTriggered: {
-      root.pulsePhase = (root.pulsePhase + 0.04) % 1.0
+      root.pulsePhase = (root.pulsePhase + 0.022) % 1.0
       chartCanvas.requestPaint()
     }
   }
@@ -100,6 +121,27 @@ Item {
         onClicked: if (root.service) root.service.trafficMode = "light"
       }
 
+      Row {
+        visible: !root.isLight
+        spacing: Commons.Style.space(4)
+        Repeater {
+          model: Model.trafficWindows()
+          Ui.Button {
+            required property int modelData
+            foreground: root.ink
+            accent: root.accent
+            bordered: true
+            selected: root.service && root.service.trafficWindow === modelData
+            text: modelData + "d"
+            onClicked: {
+              if (!root.service) return
+              root.service.setTrafficWindow(modelData)
+              root.saveSettings({ trafficWindow: modelData })
+            }
+          }
+        }
+      }
+
       Ui.TextField {
         id: lightUserInput
         visible: root.isLight
@@ -119,12 +161,30 @@ Item {
       Item { Layout.fillWidth: true }
 
       Ui.Button {
-        visible: !!root.view && !root.isLight
+        visible: !!root.view
         foreground: root.ink
         accent: root.accent
         bordered: true
         text: strings.t("traffic.exportHtml")
         onClicked: if (root.service) root.service.exportTrafficReport()
+      }
+
+      Ui.Button {
+        visible: !!root.view && !root.isLight
+        foreground: root.ink
+        accent: root.accent
+        bordered: true
+        text: strings.t("traffic.exportCsv")
+        onClicked: if (root.service) root.service.exportTrafficData("csv")
+      }
+
+      Ui.Button {
+        visible: !!root.view && !root.isLight
+        foreground: root.ink
+        accent: root.accent
+        bordered: true
+        text: strings.t("traffic.exportJson")
+        onClicked: if (root.service) root.service.exportTrafficData("json")
       }
 
       Ui.Button {
@@ -146,13 +206,19 @@ Item {
 
     // Confirm >200 API requests prompt
     Rectangle {
-      visible: !!(root.service && root.service.trafficError === "confirm")
+      readonly property bool needed: !!(root.service && root.service.trafficError === "confirm")
+      visible: opacity > 0.01
+      opacity: needed ? 1 : 0
       Layout.fillWidth: true
-      implicitHeight: Commons.Style.space(42)
+      implicitHeight: needed ? Commons.Style.space(42) : 0
+      clip: true
       radius: Commons.Style.cornerRadius
       color: Qt.alpha(root.accent, 0.12)
       border.width: 1
       border.color: Qt.alpha(root.accent, 0.5)
+      Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(160); easing.type: Easing.OutCubic } }
+      Behavior on implicitHeight { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+      Behavior on border.color { ColorAnimation { duration: Commons.Style.duration(160) } }
 
       RowLayout {
         anchors.fill: parent
@@ -173,13 +239,19 @@ Item {
 
     // Token setup / Error banner
     Rectangle {
-      visible: !!(root.service && root.service.trafficError !== "" && root.service.trafficError !== "confirm")
+      readonly property bool needed: !!(root.service && root.service.trafficError !== "" && root.service.trafficError !== "confirm")
+      visible: opacity > 0.01
+      opacity: needed ? 1 : 0
       Layout.fillWidth: true
-      implicitHeight: errRow.implicitHeight + Commons.Style.space(16)
+      implicitHeight: needed ? (errRow.implicitHeight + Commons.Style.space(16)) : 0
+      clip: true
       radius: Commons.Style.cornerRadius
       color: Qt.alpha(Commons.Color.urgent, 0.1)
       border.width: 1
       border.color: Qt.alpha(Commons.Color.urgent, 0.45)
+      Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(160); easing.type: Easing.OutCubic } }
+      Behavior on implicitHeight { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+      Behavior on border.color { ColorAnimation { duration: Commons.Style.duration(160) } }
 
       ColumnLayout {
         id: errRow
@@ -267,7 +339,7 @@ Item {
 
               ColumnLayout {
                 spacing: 1
-                PlainText { font.pixelSize: Commons.Style.space(10); color: root.muted; text: strings.t("traffic.views14d") }
+                PlainText { font.pixelSize: Commons.Style.space(10); color: root.muted; text: strings.t("traffic.viewsRange").arg(root.view ? root.view.dailyViews.length : 14) }
                 RowLayout {
                   spacing: Commons.Style.space(6)
                   PlainText {
@@ -285,7 +357,7 @@ Item {
 
               ColumnLayout {
                 spacing: 1
-                PlainText { font.pixelSize: Commons.Style.space(10); color: root.muted; text: strings.t("traffic.clones14d") }
+                PlainText { font.pixelSize: Commons.Style.space(10); color: root.muted; text: strings.t("traffic.clonesRange").arg(root.view ? root.view.dailyViews.length : 14) }
                 RowLayout {
                   spacing: Commons.Style.space(6)
                   PlainText {
@@ -316,7 +388,7 @@ Item {
                   anchors.centerIn: parent
                   font.pixelSize: Commons.Style.space(11)
                   color: root.accent
-                  text: root.view && root.hoverDay >= 0 && root.hoverDay < 14
+                  text: root.view && root.hoverDay >= 0 && root.hoverDay < root.view.dayLabels.length
                     ? root.view.dayLabels[root.hoverDay] + " · " + Model.fmtNum(root.view.dailyViews[root.hoverDay]) + "v / " + Model.fmtNum(root.view.dailyClones[root.hoverDay]) + "c"
                     : ""
                 }
@@ -338,9 +410,9 @@ Item {
                 var v = root.view
                 if (!v || v.light || !v.dailyViews) return
 
-                var n = 14
+                var n = Math.max(1, v.dailyViews.length)
                 var colW = width / n
-                var barW = Math.max(3, colW * 0.34)
+                var barW = Math.max(2, Math.min(Commons.Style.space(9), colW * 0.34))
                 var maxVal = Math.max(1, v.maxDay)
                 var acc = root.accent
                 var ink = root.ink
@@ -369,7 +441,10 @@ Item {
               MouseArea {
                 anchors.fill: parent
                 hoverEnabled: true
-                onPositionChanged: function(m) { root.hoverDay = Math.max(0, Math.min(13, Math.floor(m.x / (width / 14)))) }
+                onPositionChanged: function(m) {
+                  var n = root.view && root.view.dailyViews ? Math.max(1, root.view.dailyViews.length) : 14
+                  root.hoverDay = Math.max(0, Math.min(n - 1, Math.floor(m.x / (width / n))))
+                }
                 onExited: root.hoverDay = -1
               }
             }
@@ -396,26 +471,123 @@ Item {
           }
         }
 
-        // Top Referrers (Traffic mode)
-        Flow {
-          visible: !!(root.view && !root.isLight && root.view.referrers && root.view.referrers.length > 0)
+        // API budget meter (fine-grained PAT hourly allowance)
+        Rectangle {
+          visible: !!(root.view && !root.isLight && root.view.budget && root.view.budget.limit > 0)
           Layout.fillWidth: true
-          spacing: Commons.Style.space(6)
-          Repeater {
-            model: root.view && root.view.referrers ? root.view.referrers : []
-            Rectangle {
-              required property var modelData
-              implicitWidth: refTxt.implicitWidth + Commons.Style.space(14)
-              implicitHeight: Commons.Style.space(22)
-              radius: Commons.Style.cornerRadius
-              color: Qt.alpha(root.ink, 0.05)
-              border.width: 1
-              border.color: Qt.alpha(root.ink, 0.14)
+          implicitHeight: budgetCol.implicitHeight + Commons.Style.space(14)
+          radius: Commons.Style.cornerRadius
+          color: Qt.alpha(root.ink, 0.035)
+          border.width: 1
+          border.color: Qt.alpha(root.ink, 0.14)
+
+          ColumnLayout {
+            id: budgetCol
+            anchors.fill: parent
+            anchors.margins: Commons.Style.space(8)
+            spacing: Commons.Style.space(5)
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Commons.Style.space(8)
               PlainText {
-                id: refTxt
-                anchors.centerIn: parent
-                font.pixelSize: Commons.Style.space(11)
-                text: modelData.name + " · " + Model.compactNum(modelData.count)
+                Layout.fillWidth: true
+                font.pixelSize: Commons.Style.space(10)
+                color: root.muted
+                text: strings.t("traffic.budget") + " · " + (root.view ? root.view.budget.remaining : 0) + "/" + (root.view ? root.view.budget.limit : 0) + " left"
+              }
+              PlainText {
+                visible: !!(root.view && root.view.budget && root.view.budget.reset > 0)
+                font.pixelSize: Commons.Style.space(10)
+                color: root.muted
+                text: root.view && root.view.budget.reset > 0
+                  ? strings.t("traffic.budgetReset").arg(Qt.formatDateTime(new Date(root.view.budget.reset * 1000), "HH:mm"))
+                  : ""
+              }
+            }
+            Rectangle {
+              Layout.fillWidth: true
+              implicitHeight: Commons.Style.space(5)
+              radius: implicitHeight / 2
+              color: Qt.alpha(root.ink, 0.1)
+              Rectangle {
+                width: parent.width * (root.view ? Model.budgetPct(root.view.budget) : 0)
+                height: parent.height
+                radius: parent.radius
+                color: root.view && root.view.budget.remaining <= 10 ? Commons.Color.urgent : root.accent
+                Behavior on width { NumberAnimation { duration: Commons.Style.duration(260); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+                Behavior on color { ColorAnimation { duration: Commons.Style.duration(160) } }
+              }
+            }
+          }
+        }
+
+        // Referrer & path depth tables
+        RowLayout {
+          visible: !!(root.view && !root.isLight)
+          Layout.fillWidth: true
+          spacing: Commons.Style.space(8)
+
+          Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: refTable.implicitHeight + Commons.Style.space(12)
+            radius: Commons.Style.cornerRadius
+            color: Qt.alpha(root.ink, 0.035)
+            border.width: 1
+            border.color: Qt.alpha(root.ink, 0.14)
+            ColumnLayout {
+              id: refTable
+              anchors.fill: parent
+              anchors.margins: Commons.Style.space(8)
+              spacing: Commons.Style.space(3)
+              PlainText { font.bold: true; font.pixelSize: Commons.Style.space(10); color: root.muted; text: strings.t("traffic.referrers") }
+              PlainText {
+                visible: !root.view || !root.view.referrers || root.view.referrers.length === 0
+                font.pixelSize: Commons.Style.space(10)
+                color: root.muted
+                text: "—"
+              }
+              Repeater {
+                model: root.view && root.view.referrers ? root.view.referrers : []
+                RowLayout {
+                  required property var modelData
+                  Layout.fillWidth: true
+                  spacing: Commons.Style.space(6)
+                  PlainText { Layout.fillWidth: true; font.pixelSize: Commons.Style.space(10); text: modelData.name }
+                  PlainText { font.pixelSize: Commons.Style.space(10); color: root.accent; font.bold: true; text: Model.compactNum(modelData.count) }
+                }
+              }
+            }
+          }
+
+          Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: pathTable.implicitHeight + Commons.Style.space(12)
+            radius: Commons.Style.cornerRadius
+            color: Qt.alpha(root.ink, 0.035)
+            border.width: 1
+            border.color: Qt.alpha(root.ink, 0.14)
+            ColumnLayout {
+              id: pathTable
+              anchors.fill: parent
+              anchors.margins: Commons.Style.space(8)
+              spacing: Commons.Style.space(3)
+              PlainText { font.bold: true; font.pixelSize: Commons.Style.space(10); color: root.muted; text: strings.t("traffic.paths") }
+              PlainText {
+                visible: !root.view || !root.view.paths || root.view.paths.length === 0
+                font.pixelSize: Commons.Style.space(10)
+                color: root.muted
+                text: "—"
+              }
+              Repeater {
+                model: root.view && root.view.paths ? root.view.paths : []
+                RowLayout {
+                  required property var modelData
+                  Layout.fillWidth: true
+                  spacing: Commons.Style.space(6)
+                  PlainText { Layout.fillWidth: true; font.pixelSize: Commons.Style.space(10); text: modelData.name }
+                  PlainText { font.pixelSize: Commons.Style.space(10); color: root.accent; font.bold: true; text: Model.compactNum(modelData.count) }
+                }
               }
             }
           }
@@ -461,7 +633,8 @@ Item {
                   Rectangle {
                     required property int modelData
                     required property int index
-                    readonly property bool colHov: root.hoverDay === index
+                    readonly property bool colHov: root.hoverDay >= 0 && root.view &&
+                      root.hoverDay === (root.view.dailyViews.length - (repoRow.modelData.levels.length) + index)
                     width: Commons.Style.space(12)
                     height: Commons.Style.space(15)
                     radius: 2

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
@@ -53,6 +54,58 @@ class BackendTests(unittest.TestCase):
 
     def test_traffic_board_clean_token(self):
         self.assertEqual(traffic_board.clean_token("\x1b[200~ghp_abc123\x1b[201~"), "ghp_abc123")
+
+    def test_traffic_board_tightens_saved_token_before_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = Path(tmp) / "token"
+            token_file.write_text("ghp_saved\n", encoding="utf-8")
+            token_file.chmod(0o644)
+            with mock.patch.object(traffic_board, "TOKEN_FILE", token_file), \
+                    mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}):
+                self.assertEqual(traffic_board.saved_token(), ("ghp_saved", "file"))
+            self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
+
+    def test_traffic_board_refuses_symlinked_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.write_text("ghp_secret\n", encoding="utf-8")
+            token_file = Path(tmp) / "token"
+            token_file.symlink_to(target)
+            with mock.patch.object(traffic_board, "TOKEN_FILE", token_file), \
+                    mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}):
+                with self.assertRaises(SystemExit):
+                    traffic_board.saved_token()
+
+    def test_traffic_history_upserts_without_double_counting(self):
+        repos = [
+            {"views": {"daily": [{"date": "2026-01-01", "count": 2}]},
+             "clones": {"daily": [{"date": "2026-01-01", "count": 1}]}},
+            {"views": {"daily": [{"date": "2026-01-01", "count": 3}]},
+             "clones": {"daily": [{"date": "2026-01-01", "count": 1}]}},
+        ]
+        first = traffic_board.merge_history([], repos)
+        self.assertEqual(first, [{"date": "2026-01-01", "views": 5, "clones": 2}])
+        second = traffic_board.merge_history(first, repos)
+        self.assertEqual(second, [{"date": "2026-01-01", "views": 5, "clones": 2}])
+        kept = traffic_board.merge_history(
+            [{"date": "2026-01-01", "views": 9, "clones": 4}], repos
+        )
+        self.assertEqual(kept, [{"date": "2026-01-01", "views": 9, "clones": 4}])
+
+    def test_traffic_board_save_token_tightens_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp) / "config"
+            config_dir.mkdir()
+            token_file = config_dir / "token"
+            token_file.write_text("old\n", encoding="utf-8")
+            token_file.chmod(0o644)
+            with mock.patch.object(traffic_board, "CONFIG_DIR", config_dir), \
+                    mock.patch.object(traffic_board, "TOKEN_FILE", token_file), \
+                    mock.patch.object(traffic_board, "saved_token", return_value=("", "")), \
+                    mock.patch("getpass.getpass", return_value="ghp_new"):
+                self.assertEqual(traffic_board.load_token(save=True), ("ghp_new", "prompt"))
+            self.assertEqual(token_file.read_text(encoding="utf-8"), "ghp_new\n")
+            self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

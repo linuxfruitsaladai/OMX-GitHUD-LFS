@@ -83,11 +83,38 @@ Item {
   readonly property var trustedLfsRepos: Array.isArray(setting("trustedLfsRepos", [])) ? setting("trustedLfsRepos", []) : []
   readonly property int actionsPollSec: Math.max(10, Math.min(300, Number(setting("actionsPollSec", 20)) || 20))
   readonly property bool autoWatchMine: setting("autoWatchMine", true) !== false
+  readonly property int trafficTtlMs: Math.max(15, Math.min(720, Number(setting("trafficTtlMin", 60)) || 60)) * 60000
+  readonly property int weeklyGoal: Math.max(0, Math.min(200, Number(setting("weeklyGoal", 14)) || 0))
+  readonly property real densityScale: Model.clampScale(setting("densityScale", 1))
+  readonly property bool highContrast: setting("highContrast", false) === true
+  readonly property string pixelPalette: String(setting("pixelPalette", "") || "")
+  readonly property bool quietHoursEnabled: setting("quietHoursEnabled", false) === true
+  readonly property string quietStart: String(setting("quietStart", "22:00") || "22:00")
+  readonly property string quietEnd: String(setting("quietEnd", "07:00") || "07:00")
+  readonly property bool notifyReview: setting("notifyReview", true) !== false
+  readonly property bool notifyTraffic: setting("notifyTraffic", true) !== false
+  readonly property bool notifyCi: setting("notifyCi", true) !== false
+
+  // A single shared clock keeps stale-data banners and relative ages live
+  // without every view starting its own timer.
+  property double clockNow: Date.now()
+
+  Timer {
+    interval: 30000
+    running: true
+    repeat: true
+    onTriggered: service.clockNow = Date.now()
+  }
+
+  readonly property bool quietNow: quietHoursEnabled &&
+    Model.quietHoursActive(new Date(clockNow), quietStart, quietEnd)
 
   property bool panelOpen: false
 
   function applySettings(s) {
     widgetSettings = s || ({})
+    var w = Model.normalizeWindow(setting("trafficWindow", 14))
+    if (w !== trafficWindow) trafficWindow = w
     restartFsWatcher()
     syncGitIdentityIfNeeded()
   }
@@ -109,6 +136,7 @@ Item {
   property var searchResult: null
   property string inboxMessage: ""
   property bool inboxError: false
+  property string ghError: ""
   property double ghLastAttempt: 0
   property double ghFinishedAt: 0
   property var ghArgs: []
@@ -137,6 +165,11 @@ Item {
 
   readonly property int unreadInboxCount: report.sections && report.sections.inbox ? (report.sections.inbox.unread || 0) : 0
   readonly property int attentionCount: report.sections && report.sections.attention ? (report.sections.attention.count || 0) : 0
+
+  property double reportLoadedAt: 0
+  property bool reportFromCache: false
+  readonly property bool reportStale: !!report.login && Model.staleAfter(reportLoadedAt, clockNow, 15 * 60000)
+  property var notifiedReviews: ({})
 
   function parseHostsYml(text) {
     var block = /^github\.com:\s*\n((?:[ \t]+.*\n?|\s*\n)*)/m.exec(text || "")
@@ -203,9 +236,74 @@ Item {
       return
     }
     if (report.login !== result.login) { searchResult = null; inboxMessage = "" }
+    if (result.error && report.login) {
+      ghError = String(result.error)
+      return
+    }
+    ghError = ""
     report = result
+    reportLoadedAt = Date.now()
+    reportFromCache = false
     ghFinishedAt = Date.now()
+    saveReportTimer.restart()
     syncGitIdentityIfNeeded()
+    scanReviewNotifications()
+  }
+
+  // ---------- PR / issue inspector ----------
+  property string detailKey: ""
+  property string detailRequestKey: ""
+  property var detail: null
+  property bool detailLoading: false
+  property string detailError: ""
+
+  function inspectRow(row) {
+    var ref = Model.rowReference(row)
+    if (!ref) return
+    detailKey = ref.key
+    if (detail && detail.repo === ref.repo && detail.number === ref.number && detailError === "") return
+    if (!report.login) {
+      detail = null
+      detailLoading = false
+      detailError = "auth"
+      return
+    }
+    if (detailProc.running) return
+    detail = null
+    detailError = ""
+    detailRequestKey = ref.key
+    detailProc.command = ["/usr/bin/python3", "-I", githubScript, "detail", report.login, ref.repo, String(ref.number)]
+    detailLoading = true
+    detailProc.running = true
+  }
+
+  function closeDetail() {
+    detailKey = ""
+    detailRequestKey = ""
+    detail = null
+    detailError = ""
+    detailLoading = false
+  }
+
+  function scanReviewNotifications() {
+    if (!notifyReview || !report.login) return
+    var sec = report.sections ? report.sections.attention : null
+    if (!sec || !Array.isArray(sec.rows)) return
+    var seen = notifiedReviews || ({})
+    var next = {}
+    var fresh = []
+    for (var i = 0; i < sec.rows.length; i++) {
+      var row = sec.rows[i] || {}
+      if (!row.url || !Array.isArray(row.attention) || row.attention.indexOf("review") < 0) continue
+      next[row.url] = true
+      if (!seen[row.url]) fresh.push(row)
+    }
+    notifiedReviews = next
+    var max = Math.min(3, fresh.length)
+    for (var j = 0; j < max; j++) {
+      sendSafeNotification("Review requested · " + Model.sanitizePlainText(fresh[j].detail, 120),
+        fresh[j].title, 1, "󰍉", "review")
+    }
   }
 
   function readIdentity() {
@@ -303,6 +401,63 @@ Item {
     }
   }
 
+  // Offline snapshot: keep the last good report so a cold start or a network
+  // outage still renders data, clearly marked as cached.
+  Timer {
+    id: saveReportTimer
+    interval: 400
+    onTriggered: {
+      if (!service.report.login || service.reportFromCache) return
+      reportCacheFile.setText(JSON.stringify({
+        savedAt: service.reportLoadedAt || Date.now(),
+        report: service.report
+      }))
+    }
+  }
+
+  FileView {
+    id: reportCacheFile
+    path: service.actionsStateDir + "/snapshot.json"
+    printErrors: false
+    onLoaded: {
+      if (service.report.login) return
+      try {
+        var data = JSON.parse(text())
+        var cached = data && data.report
+        if (cached && cached.login && cached.sections) {
+          service.report = cached
+          service.reportLoadedAt = Number(data.savedAt) || 0
+          service.reportFromCache = true
+          service.syncGitIdentityIfNeeded()
+        }
+      } catch (e) {}
+    }
+  }
+
+  Process {
+    id: detailProc
+    stdout: StdioCollector { id: detailOut }
+    onExited: function(code) {
+      service.detailLoading = false
+      // The inspector was dismissed, or another row was selected, while this
+      // request was in flight. Drop the stale result.
+      if (!service.detailKey || service.detailKey !== service.detailRequestKey) return
+      var parsed = null
+      try { parsed = JSON.parse(detailOut.text) } catch (e) { parsed = null }
+      if (parsed && typeof parsed.error === "string") {
+        service.detailError = parsed.error
+        return
+      }
+      var normalized = Model.normalizeDetail(parsed)
+      if (normalized) {
+        service.detail = normalized
+        service.detailError = ""
+      } else {
+        service.detailError = code === 0 ? "unavailable" : "network"
+      }
+    }
+  }
+
   Process {
     id: identityProc
     stdout: StdioCollector { id: idOut }
@@ -351,6 +506,13 @@ Item {
   property var notifyQueue: []
   property string currentNotifyPayload: ""
   property bool notifying: false
+  property bool runControlBusy: false
+  property string runControlKey: ""
+  property string lastRunAction: ""
+  property string runActionMessage: ""
+  property string runActionError: ""
+  property var failedLogs: ({})
+  property string logsLoadingKey: ""
 
   readonly property var activeActionsRuns: Model.activeRuns(actionsState, liveRuns)
   readonly property int watchedActiveCount: activeActionsRuns.filter(function(r) { return !!(actionsState.watched && actionsState.watched[r.key]) }).length
@@ -421,6 +583,25 @@ Item {
   function fetchRunJobs(run) {
     enqueueActions(Model.jobsRequest(run.repo, run.id), true)
     pumpActions()
+  }
+
+  function controlRun(action, repo, id) {
+    if (runControlBusy || !report.login) return
+    if (action !== "cancel" && action !== "rerun" && action !== "rerun-failed-jobs") return
+    runControlBusy = true
+    runControlKey = repo + "#" + id
+    lastRunAction = action
+    runActionMessage = ""
+    runActionError = ""
+    runControlProc.command = ["/usr/bin/python3", "-I", githubScript, "run", report.login, repo, String(id), action]
+    runControlProc.running = true
+  }
+
+  function fetchFailedLogs(repo, id) {
+    if (!report.login || logsLoadingKey !== "") return
+    logsLoadingKey = repo + "#" + id
+    logsProc.command = ["/usr/bin/python3", "-I", githubScript, "logs", report.login, repo, String(id)]
+    logsProc.running = true
   }
   function refreshActionsChoices() {
     if (repoChoices.length > 0 || actionsProblem === "auth" || actionsProblem === "missing") return
@@ -528,18 +709,23 @@ Item {
           p === "failed" ? "CI Failed · " + run.repo : (p === "passed" ? "CI Passed · " + run.repo : "CI " + p + " · " + run.repo),
           run.name + (run.branch ? " (" + run.branch + ")" : ""),
           p === "failed" ? 2 : 1,
-          p === "failed" ? "󰅚" : "󰗡"
+          p === "failed" ? "󰅚" : "󰗡",
+          "ci"
         )
       } else if (isWatched && p === "waiting" && !next.notified[stampKey]) {
         next.notified[stampKey] = now
-        sendSafeNotification("CI Waiting · " + run.repo, run.name + " awaits approval", 1, "󰏦")
+        sendSafeNotification("CI Waiting · " + run.repo, run.name + " awaits approval", 1, "󰏦", "ci")
       }
     }
     next.recent = next.recent.slice(0, Model.MAX_RECENT)
     actionsState = next
   }
 
-  function sendSafeNotification(summary, body, urgency, glyph) {
+  function sendSafeNotification(summary, body, urgency, glyph, kind) {
+    if (kind === "ci" && !notifyCi) return false
+    if (kind === "traffic" && !notifyTraffic) return false
+    if (kind === "review" && !notifyReview) return false
+    if (quietNow) return false
     var payload = JSON.stringify({
       app: "OMX-GitHUD-LFS",
       replaceId: 0,
@@ -550,6 +736,7 @@ Item {
     })
     notifyQueue.push(payload)
     pumpNotify()
+    return true
   }
 
   function pumpNotify() {
@@ -585,6 +772,54 @@ Item {
     }
   }
 
+  Process {
+    id: runControlProc
+    stdout: StdioCollector { id: runControlOut }
+    onExited: function(code) {
+      service.runControlBusy = false
+      var parsed = null
+      try { parsed = JSON.parse(runControlOut.text) } catch (e) { parsed = null }
+      if (parsed && typeof parsed.error === "string") {
+        service.runActionError = parsed.error
+        return
+      }
+      service.runActionError = ""
+      service.runActionMessage = Model.runActionLabel(service.lastRunAction)
+      // Force the affected repo to refetch on the next tick.
+      var repo = service.runControlKey.split("#")[0]
+      if (repo) {
+        var nextEtags = Model.shallow(service.actionsEtags)
+        delete nextEtags["repos/" + repo + "/actions/runs?per_page=30"]
+        service.actionsEtags = nextEtags
+        var nextListed = Model.shallow(service.actionsListed)
+        delete nextListed[repo]
+        service.actionsListed = nextListed
+      }
+      service.runControlKey = ""
+      service.actionsPausedUntil = 0
+      Qt.callLater(service.tickActions)
+    }
+  }
+
+  Process {
+    id: logsProc
+    stdout: StdioCollector { id: logsOut }
+    onExited: function(code) {
+      var key = service.logsLoadingKey
+      service.logsLoadingKey = ""
+      var parsed = null
+      try { parsed = JSON.parse(logsOut.text) } catch (e) { parsed = null }
+      var normalized = Model.normalizeLogs(parsed)
+      if (!normalized) {
+        var errText = parsed && typeof parsed.error === "string" ? parsed.error : (code === 0 ? "unavailable" : "network")
+        normalized = { key: key, repo: "", runId: 0, job: "", lines: [], available: false, error: errText }
+      }
+      var next = Model.shallow(service.failedLogs)
+      next[normalized.key || key] = normalized
+      service.failedLogs = next
+    }
+  }
+
   Timer {
     interval: (service.activeActionsRuns.length > 0 ? service.actionsPollSec : 60) * 1000
     running: service.actionsReady && (service.actionsState.repos || []).length > 0
@@ -607,11 +842,24 @@ Item {
   property bool hasTrafficToken: false
   property string trafficExportPath: ""
   property string trafficReportPath: ""
+  property string trafficExportKind: "html"
+  property int trafficWindow: Model.normalizeWindow(setting("trafficWindow", 14))
+  property double trafficLoadedAt: 0
+  property double lightLoadedAt: 0
+  property string trafficSpikeKey: ""
 
   readonly property var trafficView: trafficMode === "light"
     ? Model.buildLightTraffic(lightSnapshot)
-    : Model.buildTraffic(trafficSnapshot)
+    : Model.buildTraffic(trafficSnapshot, trafficWindow)
+  readonly property bool trafficStale: trafficView !== null &&
+    Model.staleAfter(trafficMode === "light" ? lightLoadedAt : trafficLoadedAt, clockNow, trafficTtlMs)
   readonly property bool trafficSpike: trafficView !== null && trafficView.spike === true && trafficError === ""
+
+  function setTrafficWindow(days) {
+    var next = Model.normalizeWindow(days)
+    if (next === trafficWindow) return
+    trafficWindow = next
+  }
 
   function probeTrafficToken() {
     if (!tokenProbeProc.running) tokenProbeProc.running = true
@@ -640,7 +888,7 @@ Item {
     var clean = String(tok || "").trim()
     if (!/^[A-Za-z0-9_]{20,255}$/.test(clean)) return
     tokenWriteProc.command = [
-      "sh", "-c", "mkdir -p \"$1\" && chmod 700 \"$1\" && umask 077 && printf '%s\\n' \"$2\" > \"$1/token\" && chmod 600 \"$1/token\"",
+      "sh", "-c", "mkdir -p \"$1\" && chmod 700 \"$1\" && rm -f \"$1/token\" && umask 077 && printf '%s\\n' \"$2\" > \"$1/token\"",
       "sh", trafficConfigDir, clean
     ]
     tokenWriteProc.running = true
@@ -658,10 +906,28 @@ Item {
     var srcPath = trafficMode === "light"
       ? (trafficDataDir + "/light/" + lightUser.toLowerCase() + ".json")
       : (trafficDataDir + "/panel.json")
+    trafficExportKind = "html"
     trafficReportPath = outPath
     trafficExporter.command = [
       "sh", "-c", "mkdir -p \"$1\" && exec python3 -I \"$2\" --from-json \"$3\" --out \"$4\"",
       "sh", trafficExportDir, trafficScript, srcPath, outPath
+    ]
+    trafficExporter.running = true
+  }
+
+  function exportTrafficData(fmt) {
+    if (!trafficView || trafficExporter.running) return
+    var kind = fmt === "csv" ? "csv" : "json"
+    var ts = Qt.formatDateTime(new Date(), "yyyyMMdd-HHmmss")
+    var outPath = trafficExportDir + "/gh-traffic-" + ts + "." + kind
+    var srcPath = trafficMode === "light"
+      ? (trafficDataDir + "/light/" + lightUser.toLowerCase() + ".json")
+      : (trafficDataDir + "/panel.json")
+    trafficExportKind = kind
+    trafficReportPath = outPath
+    trafficExporter.command = [
+      "sh", "-c", "mkdir -p \"$1\" && exec python3 -I \"$2\" --from-json \"$3\" --out \"$4\" --export \"$5\"",
+      "sh", trafficExportDir, trafficScript, srcPath, outPath, kind
     ]
     trafficExporter.running = true
   }
@@ -693,11 +959,30 @@ Item {
         service.trafficConfirmInfo = null
         if (payload.light === true) {
           service.lightSnapshot = payload
+          service.lightLoadedAt = Date.now()
           lightCacheFile.path = service.trafficDataDir + "/light/" + String(payload.user || "").toLowerCase() + ".json"
           lightCacheFile.setText(JSON.stringify(payload))
         } else {
           service.trafficSnapshot = payload
+          service.trafficLoadedAt = Date.now()
           trafficCacheFile.setText(JSON.stringify(payload))
+          // One traffic-spike alert per day; clearing the key when traffic is
+          // normal lets a later spike alert again.
+          var tv = Model.buildTraffic(payload, service.trafficWindow)
+          if (tv && tv.spike) {
+            var hist = Array.isArray(tv.history) && tv.history.length ? tv.history[tv.history.length - 1].date : ""
+            var spikeKey = String(hist || new Date(tv.generated).toISOString().slice(0, 10))
+            if (spikeKey !== service.trafficSpikeKey) {
+              service.trafficSpikeKey = spikeKey
+              service.sendSafeNotification(
+                "Traffic spike · " + (tv.user || "GitHub"),
+                "Views jumped to " + Model.fmtNum(tv.dailyViews[tv.dailyViews.length - 1]) + " in a day",
+                1, "󰈈", "traffic"
+              )
+            }
+          } else {
+            service.trafficSpikeKey = ""
+          }
         }
       } else if (payload && payload.error === "confirm") {
         service.trafficError = "confirm"
@@ -716,8 +1001,10 @@ Item {
     id: trafficExporter
     onExited: function(code) {
       if (code === 0) {
-        service.trafficConfirmation = "Exported HTML report"
-        service.sendSafeNotification("Traffic Report Exported", service.trafficReportPath, 1, "")
+        var kind = service.trafficExportKind
+        service.trafficConfirmation = kind === "html" ? "Exported HTML report"
+          : "Exported " + kind.toUpperCase() + " · " + service.trafficReportPath
+        service.sendSafeNotification("Traffic Export Saved", service.trafficReportPath, 1, "󰈙", "traffic")
       }
     }
   }
@@ -729,7 +1016,10 @@ Item {
     onLoaded: {
       try {
         var d = JSON.parse(text())
-        if (d && d.ok === true) service.trafficSnapshot = d
+        if (d && d.ok === true) {
+          service.trafficSnapshot = d
+          if (!service.trafficLoadedAt) service.trafficLoadedAt = Date.now()
+        }
       } catch (e) {}
     }
   }
@@ -741,7 +1031,10 @@ Item {
     onLoaded: {
       try {
         var d = JSON.parse(text())
-        if (d && d.ok === true) service.lightSnapshot = d
+        if (d && d.ok === true) {
+          service.lightSnapshot = d
+          if (!service.lightLoadedAt) service.lightLoadedAt = Date.now()
+        }
       } catch (e) {}
     }
   }

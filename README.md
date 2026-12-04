@@ -18,7 +18,7 @@
 vibe      = "OMX-LockScreen-LFS 8x8 Bayer PixelField + etched OMX·GITHUD wordmark"
 layout    = "Smooth vertical & horizontal auto-expansion (680px -> 1160px full matrix)"
 diet      = "1px-per-cell Canvas backdrop + 0% CPU when panel closed or fullscreen"
-engines   = ["GitHub Queues & Inbox", "Actions CI", "14d Traffic Board", "Local Git + LFS"]
+engines   = ["GitHub Queues & Inbox", "Actions CI", "14/30/90d Traffic Board", "Local Git + LFS"]
 themes    = "All 22+ Omarchy stock palettes + live Commons.Color & colors.toml sync"
 ```
 
@@ -72,16 +72,36 @@ Diagonal wave reveal across the 53-week contribution heatmap with breathing shim
 ### 3. Five Combined Engines in One Plugin
 | Tab | Capabilities |
 |---|---|
-| **Overview** | Weekly velocity cards (commits, PRs merged, reviews, closed), animated 53-week contribution heatmap, streaks, active GitHub repos |
-| **Queues** | Attention items, Assigned/Filed issues, My PRs (with merge-readiness pills & `Ready` filter), Reviews, Projects v2, Inbox (`Mark Read` / `Done`), Global Search (`Ctrl+K`, `owner/repo#123`) |
-| **Actions** | Live GitHub Actions CI via conditional `If-None-Match` ETag polling (`gh api`), pulsing phase dots, animated segmented job progress bars, expandable job/step details, `Mine / All` filter, Watch rules, and stdin D-Bus desktop notifications (`backend/notify.pl`) |
-| **Traffic** | 14-day Views, Clones, `▲/▼ %` trend deltas, top referrers, offline HTML report export (`~/gh-traffic/exports/`), and unauthenticated Public User light mode |
-| **Local Git** | Multi-root local repo discovery, debounced `inotify` watcher (`backend/fs_watch.py`), untrusted config isolation (`GIT_CONFIG_COUNT`), per-repo Git LFS detection & trust toggles, `Pull All` batch runner, inline Commit/Push/Pull/Fetch/Merge/Abort/Add Remote, multi-forge web links (GitHub, GitLab, Codeberg/Gitea/Forgejo, Bitbucket), and `lazygit` / terminal / file manager launchers |
+| **Overview** | Weekly velocity cards (commits, PRs merged, reviews, closed), animated 53-week contribution heatmap, streaks, weekly goal progress, 7-day comparison, pinned repositories, latest release digest, and active GitHub repos |
+| **Queues** | Attention items, Assigned/Filed issues, My PRs (with merge-readiness pills & `Ready` filter), Reviews, Projects v2, Inbox (`Mark Read` / `Done`), Global Search (`Ctrl+K`, `owner/repo#123`), per-row quick actions (peek / copy / open), and a PR/issue inspector peek with labels, reviews, and actions |
+| **Actions** | Live GitHub Actions CI via conditional `If-None-Match` ETag polling (`gh api`), pulsing phase dots, animated segmented job progress bars, expandable job/step details, failed-job log tail, confirmed cancel/rerun/rerun-failed controls, `Mine / All` filter, Watch rules, and stdin D-Bus desktop notifications (`backend/notify.pl`) with quiet hours |
+| **Traffic** | 14/30/90-day Views & Clones with persisted history, `▲/▼ %` trend deltas, top referrers and paths tables, API budget meter, CSV/JSON data export, offline HTML report export (`~/gh-traffic/exports/`), bar sparkline, and unauthenticated Public User light mode |
+| **Local Git** | Multi-root local repo discovery, debounced `inotify` watcher (`backend/fs_watch.py`), untrusted config isolation (`GIT_CONFIG_COUNT`), branch switch/create, stash & stash-pop, conflict resolution (ours/theirs), per-repo Git LFS detection, trust toggles, track/migrate actions, `Pull All` batch runner, inline Commit/Push/Pull/Fetch/Merge/Abort/Add Remote, multi-forge web links (GitHub, GitLab, Codeberg/Gitea/Forgejo, Bitbucket), and `lazygit` / terminal / file manager launchers |
 
 ### 4. Security & Performance Hygiene
 - **Zero second Quickshell process**: Runs entirely inside `omarchy-shell` as a capability-scoped `bar-widget` + `service` plugin using `PluginBarApi` / `PluginShellApi`, `import qs.Commons as Commons`, and `root.bar.barForeground` / `Style.*` tokens (transparent-bar safe in Omarchy 4.6+).
 - **Full-sleep idle behavior**: Bar status animations stop automatically when `underFullscreen`, `barHidden`, or `sessionLocked` is active; the panel `HudPixelField` and heatmap timers stop immediately when closed (`Style.reduceMotion` respected everywhere).
+- **Resilient & accessible**: the last good report is cached under `~/.local/state/omarchy/gh-actions/snapshot.json` and shown with a stale banner while offline; density/font scale, high contrast, and a PixelField palette override are configurable; tabs, lists, and dialogs expose accessible roles and names.
+- **Keyboard-first navigation**: `Alt+1..5` or `Ctrl+Tab` switch tabs, `j`/`k` move list selection, `Enter` opens/peeks, `/` focuses search, and `Esc` dismisses the inspector or panel.
 - **Untrusted data & repo isolation**: All QML `Text` elements use `Text.PlainText` with markup sanitization for shared tooltip/notification sinks; `local_git.py` disables `core.fsmonitor`, `core.hooksPath`, signature checks, and `filter.*` drivers via `GIT_CONFIG_COUNT` on untrusted repositories; `notify.pl` reads JSON over stdin and `gh` receives `GH_REPO` via environment variables so private repo names never appear on `/proc/<pid>/cmdline`.
+
+### 5. Token Storage & Permissions
+
+The optional Traffic token is a secret. It lives outside the repository at `~/.config/gh-traffic/token` (respecting `XDG_CONFIG_HOME`) and is only ever written by the plugin's own helper.
+
+- **Owner-only from the first byte**: the config directory is kept at `0700`, new token files are created with mode `0600`, and the helper calls `fchmod(0600)` through the already-open descriptor before it reads or writes the secret.
+- **Legacy files are migrated before use**: tokens left by older setups with `0644` (or looser) modes are tightened in place before any secret is read. Saved tokens are re-tightened before an existing file is truncated or rewritten, so there is no window where the token is group- or world-readable.
+- **Unsafe paths are rejected**: the helper opens with `O_NOFOLLOW` and verifies the descriptor is a regular file owned by the current user. Symlinks, FIFOs, sockets, foreign-owned files, and files it cannot secure are refused rather than read.
+- **Read-only fallbacks stay in memory**: `$GITHUB_TOKEN` and `gh auth token` are read-only fallback sources; the plugin never copies either into `~/.config/gh-traffic/token` unless you explicitly use `--save-token`.
+- **If a legacy file was exposed**: the helper prints a notice when it tightens a group/world-readable file. Rotate that token on GitHub and save the replacement with `--save-token`.
+
+Manual check or repair:
+
+```bash
+ls -l ~/.config/gh-traffic/token
+chmod 700 ~/.config/gh-traffic
+chmod 600 ~/.config/gh-traffic/token
+```
 
 ---
 
@@ -126,7 +146,11 @@ omarchy bar put linuxfruitsaladai.omx-githud-lfs --section right
 | `Ctrl+E` | Toggle full horizontal & vertical expansion (`⤢ Expand`) |
 | `Ctrl+R` | Refresh active tab |
 | `Ctrl+K` | Jump to global GitHub Search |
-| `Esc` | Close Settings drawer or HUD |
+| `Ctrl+Tab` | Cycle to the next tab |
+| `j` / `k` | Move selection down / up in the active list |
+| `Enter` | Open the selected row (peek inspector) |
+| `/` | Focus the active tab's search/filter field |
+| `Esc` | Dismiss the inspector, Settings drawer, or HUD |
 
 ---
 
@@ -136,7 +160,7 @@ omarchy bar put linuxfruitsaladai.omx-githud-lfs --section right
 omarchy plugin remove linuxfruitsaladai.omx-githud-lfs
 ```
 
-Your local Git repositories, global `~/.gitconfig`, `gh` CLI authentication, `~/.local/state/omarchy/gh-actions/`, and `~/gh-traffic/` exports are preserved unless removed manually.
+Your local Git repositories, global `~/.gitconfig`, `gh` CLI authentication, a saved traffic PAT in `~/.config/gh-traffic/`, `~/.local/state/omarchy/gh-actions/`, and `~/gh-traffic/` exports are preserved unless removed manually.
 
 ---
 
@@ -145,7 +169,7 @@ Your local Git repositories, global `~/.gitconfig`, `gh` CLI authentication, `~/
 - **Required**: Omarchy Quattro shell (`omarchy-shell` 4.5 / 4.6+), `python3`, `git`, `perl` (all standard on Omarchy).
 - **Optional**:
   - [GitHub CLI](https://cli.github.com/) (`gh`, signed in via `gh auth login`) — enables Overview, Queues, Inbox, Actions CI, and Traffic fallback.
-  - Fine-grained GitHub PAT (`Administration: Read`) in `~/.config/gh-traffic/token` — optional dedicated token for 14-day Traffic stats.
+  - Fine-grained GitHub PAT (`Administration: Read`) in `~/.config/gh-traffic/token` — optional dedicated token for Traffic stats. The file must be owner-only (`chmod 600 ~/.config/gh-traffic/token`); see [Token Storage & Permissions](#5-token-storage--permissions) for how legacy and unsafe files are handled.
   - `lazygit` — used by the Local Git `Lazygit` launcher button.
 - **License**: [MIT](LICENSE)
 

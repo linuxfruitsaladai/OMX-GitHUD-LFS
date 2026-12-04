@@ -32,6 +32,7 @@ Item {
   property string pendingMerge: ""
   property string cardRemoteName: ""
   property bool lfsInfoOpen: false
+  property string pendingLfsMigrate: ""
 
   readonly property var allRepos: service ? service.localRepos : []
   readonly property var counts: service ? service.localStats : ({ all: 0, attention: 0, commit: 0, push: 0, pull: 0, local: 0, lfs: 0, pullable: 0 })
@@ -41,6 +42,12 @@ Item {
     return shown.length > 0 ? shown[0] : null
   }
   readonly property bool hasInspector: !!selected
+
+  // Animate the split ratio instead of snapping the inspector open and shut.
+  property real inspectorWidth: hasInspector ? Commons.Style.space(360) : 0
+  Behavior on inspectorWidth {
+    NumberAnimation { duration: Commons.Style.duration(230); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+  }
   readonly property var cardRemote: Model.pickRemote(selected, cardRemoteName)
   readonly property var cardLinks: Model.remoteLinks(selected, cardRemote)
 
@@ -56,8 +63,65 @@ Item {
     pendingMerge = ""
     cardRemoteName = ""
     lfsInfoOpen = false
+    pendingLfsMigrate = ""
     if (selected && service) {
       remoteInput.text = Model.remoteFromTemplate(service.remoteTemplate, selected.name)
+    }
+  }
+
+  function focusSearch() {
+    searchInput.forceActiveFocus()
+  }
+
+  function moveSelection(delta) {
+    if (shown.length === 0) return
+    var idx = -1
+    for (var i = 0; i < shown.length; i++) {
+      if (shown[i].path === selectedPath) { idx = i; break }
+    }
+    if (idx < 0) idx = 0
+    else idx = Math.max(0, Math.min(shown.length - 1, idx + delta))
+    selectedPath = shown[idx].path
+    repoList.positionViewAtIndex(idx, ListView.Contain)
+  }
+
+  function activateSelection() {
+    if (!selected) { moveSelection(1); return }
+    selectedPath = selected.path
+  }
+
+  function dismissOverlay() {
+    if (pendingLfsMigrate !== "") { pendingLfsMigrate = ""; return true }
+    if (mergeOpen) { mergeOpen = false; pendingMerge = ""; return true }
+    return false
+  }
+
+  function stash(repo) {
+    if (!repo || !service) return
+    service.runLocalAction("stash", repo.path)
+  }
+
+  function resolveConflict(repo, file, side) {
+    if (!repo || !service || !file) return
+    service.runLocalAction("resolve", repo.path, file, side)
+  }
+
+  function trackLfs(repo) {
+    var pattern = lfsPatternInput.text.trim()
+    if (!repo || !service || !pattern) return
+    service.runLocalAction("lfs-track", repo.path, pattern)
+    lfsPatternInput.text = ""
+  }
+
+  function migrateLfs(repo) {
+    var pattern = lfsPatternInput.text.trim()
+    if (!repo || !service || !pattern) return
+    var token = repo.path + ":" + pattern
+    if (pendingLfsMigrate === token) {
+      pendingLfsMigrate = ""
+      service.runLocalAction("lfs-migrate", repo.path, pattern, "confirm")
+    } else {
+      pendingLfsMigrate = token
     }
   }
 
@@ -204,6 +268,17 @@ Item {
         model: root.shown
         Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
 
+        add: Transition {
+          NumberAnimation { properties: "opacity"; from: 0; to: 1; duration: Commons.Style.duration(180); easing.type: Easing.OutCubic }
+          NumberAnimation { properties: "y"; from: Commons.Style.space(7); to: 0; duration: Commons.Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+        }
+        displaced: Transition {
+          NumberAnimation { properties: "y"; duration: Commons.Style.duration(160); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+        }
+        remove: Transition {
+          NumberAnimation { properties: "opacity"; to: 0; duration: Commons.Style.duration(120); easing.type: Easing.OutCubic }
+        }
+
         delegate: Rectangle {
           required property var modelData
           readonly property bool isSel: root.selected && root.selected.path === modelData.path
@@ -219,8 +294,12 @@ Item {
             modelData.error || (modelData.conflicts || 0) > 0 ? Commons.Color.urgent : (isSel ? root.accent : root.ink),
             isSel ? 0.7 : 0.14
           )
+          scale: rHover.containsMouse ? 1.004 : 1.0
+          Accessible.role: Accessible.ListItem
+          Accessible.name: modelData.name + (modelData.branch ? " " + modelData.branch : "")
           Behavior on color { ColorAnimation { duration: Commons.Style.duration(130) } }
           Behavior on border.color { ColorAnimation { duration: Commons.Style.duration(130) } }
+          Behavior on scale { NumberAnimation { duration: Commons.Style.duration(150); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
 
           RowLayout {
             id: rCol
@@ -318,16 +397,16 @@ Item {
 
       // Right: Smooth Auto-Expanding Inspector & Action Card
       Rectangle {
-        visible: root.hasInspector
+        visible: opacity > 0.01
         Layout.fillHeight: true
-        Layout.preferredWidth: root.hasInspector ? Commons.Style.space(360) : 0
+        Layout.preferredWidth: root.inspectorWidth
         radius: Commons.Style.cornerRadius
         color: Qt.alpha(root.ink, 0.04)
         border.width: 1
         border.color: Qt.alpha(root.accent, 0.3)
         clip: true
         opacity: root.hasInspector ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(180) } }
+        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(190); easing.type: Easing.OutCubic } }
 
         Flickable {
           anchors.fill: parent
@@ -395,6 +474,197 @@ Item {
                   font.pixelSize: Commons.Style.space(10)
                   color: root.muted
                   text: strings.t("local.lfsHint")
+                }
+              }
+            }
+
+            // Branches: switch instantly or create a new one.
+            Rectangle {
+              visible: !!root.selected
+              Layout.fillWidth: true
+              implicitHeight: branchCol.implicitHeight + Commons.Style.space(12)
+              radius: Commons.Style.cornerRadius
+              color: Qt.alpha(root.ink, 0.04)
+              border.width: 1
+              border.color: Qt.alpha(root.ink, 0.14)
+
+              ColumnLayout {
+                id: branchCol
+                anchors.fill: parent
+                anchors.margins: Commons.Style.space(8)
+                spacing: Commons.Style.space(5)
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Commons.Style.space(6)
+                  PlainText {
+                    font.bold: true
+                    font.pixelSize: Commons.Style.space(11)
+                    color: root.muted
+                    text: strings.t("local.branches")
+                  }
+                  PlainText {
+                    Layout.fillWidth: true
+                    font.pixelSize: Commons.Style.space(11)
+                    color: root.accent
+                    text: (root.selected ? root.selected.branch : "") || "—"
+                  }
+                }
+
+                Flow {
+                  Layout.fillWidth: true
+                  spacing: Commons.Style.space(4)
+                  Repeater {
+                    model: root.selected ? (root.selected.branches || []) : []
+                    Ui.Button {
+                      required property string modelData
+                      foreground: root.ink; accent: root.accent; bordered: true
+                      enabled: root.service && !root.service.localActing
+                      text: modelData
+                      tooltipText: strings.t("local.switchBranch")
+                      onClicked: root.service.runLocalAction("switch", root.selected.path, modelData)
+                    }
+                  }
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Commons.Style.space(6)
+                  Ui.TextField {
+                    id: branchInput
+                    Layout.fillWidth: true
+                    placeholderText: strings.t("local.branchPlaceholder")
+                    onAccepted: if (text.trim()) {
+                      root.service.runLocalAction("create-branch", root.selected.path, text.trim())
+                      text = ""
+                    }
+                  }
+                  Ui.Button {
+                    foreground: root.ink; accent: root.accent; bordered: true
+                    enabled: !!root.selected && branchInput.text.trim().length > 0 && root.service && !root.service.localActing
+                    text: strings.t("local.createBranch")
+                    onClicked: {
+                      root.service.runLocalAction("create-branch", root.selected.path, branchInput.text.trim())
+                      branchInput.text = ""
+                    }
+                  }
+                }
+              }
+            }
+
+            // Stash controls
+            RowLayout {
+              visible: !!root.selected
+              Layout.fillWidth: true
+              spacing: Commons.Style.space(6)
+              PlainText {
+                Layout.fillWidth: true
+                font.pixelSize: Commons.Style.space(11)
+                color: root.muted
+                text: strings.t("local.stashCount").arg(Commons.I18n.formatNumber(root.selected ? (root.selected.stashes || 0) : 0))
+              }
+              Ui.Button {
+                foreground: root.ink; accent: root.accent; bordered: true
+                enabled: !!root.selected && Model.changesCount(root.selected) > 0 && root.service && !root.service.localActing
+                text: strings.t("local.stash")
+                onClicked: root.stash(root.selected)
+              }
+              Ui.Button {
+                visible: !!root.selected && (root.selected.stashes || 0) > 0
+                foreground: root.ink; accent: root.accent; bordered: true
+                enabled: root.service && !root.service.localActing
+                text: strings.t("local.stashPop")
+                onClicked: root.service.runLocalAction("stash-pop", root.selected.path)
+              }
+            }
+
+            // Merge conflicts resolved file-by-file.
+            Rectangle {
+              visible: !!(root.selected && root.selected.conflictFiles && root.selected.conflictFiles.length > 0)
+              Layout.fillWidth: true
+              implicitHeight: conflictCol.implicitHeight + Commons.Style.space(12)
+              radius: Commons.Style.cornerRadius
+              color: Qt.alpha(Commons.Color.urgent, 0.09)
+              border.width: 1
+              border.color: Qt.alpha(Commons.Color.urgent, 0.42)
+
+              ColumnLayout {
+                id: conflictCol
+                anchors.fill: parent
+                anchors.margins: Commons.Style.space(8)
+                spacing: Commons.Style.space(4)
+                PlainText {
+                  font.bold: true
+                  font.pixelSize: Commons.Style.space(11)
+                  color: Commons.Color.urgent
+                  text: strings.t("local.conflicts")
+                }
+                Repeater {
+                  model: root.selected ? (root.selected.conflictFiles || []) : []
+                  RowLayout {
+                    required property string modelData
+                    Layout.fillWidth: true
+                    spacing: Commons.Style.space(5)
+                    PlainText {
+                      Layout.fillWidth: true
+                      font.pixelSize: Commons.Style.space(10)
+                      text: modelData
+                    }
+                    Ui.Button {
+                      foreground: root.ink; accent: root.accent; bordered: true
+                      text: strings.t("local.resolveOurs")
+                      onClicked: root.resolveConflict(root.selected, modelData, "ours")
+                    }
+                    Ui.Button {
+                      foreground: root.ink; accent: root.accent; bordered: true
+                      text: strings.t("local.resolveTheirs")
+                      onClicked: root.resolveConflict(root.selected, modelData, "theirs")
+                    }
+                  }
+                }
+              }
+            }
+
+            // LFS track / migrate controls (migrate needs an explicit confirm).
+            Rectangle {
+              visible: !!(root.selected && root.selected.usesLfs === true)
+              Layout.fillWidth: true
+              implicitHeight: lfsOpsCol.implicitHeight + Commons.Style.space(12)
+              radius: Commons.Style.cornerRadius
+              color: Qt.alpha(root.ink, 0.035)
+              border.width: 1
+              border.color: Qt.alpha(root.ink, 0.14)
+
+              ColumnLayout {
+                id: lfsOpsCol
+                anchors.fill: parent
+                anchors.margins: Commons.Style.space(8)
+                spacing: Commons.Style.space(4)
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Commons.Style.space(6)
+                  Ui.TextField {
+                    id: lfsPatternInput
+                    Layout.fillWidth: true
+                    placeholderText: strings.t("local.lfsPattern")
+                  }
+                  Ui.Button {
+                    foreground: root.ink; accent: root.accent; bordered: true
+                    enabled: lfsPatternInput.text.trim().length > 0 && root.service && !root.service.localActing
+                    text: strings.t("local.lfsTrack")
+                    onClicked: root.trackLfs(root.selected)
+                  }
+                  Ui.Button {
+                    foreground: root.pendingLfsMigrate === (root.selected ? root.selected.path + ":" + lfsPatternInput.text.trim() : "") ? Commons.Color.urgent : root.ink
+                    accent: root.pendingLfsMigrate === (root.selected ? root.selected.path + ":" + lfsPatternInput.text.trim() : "") ? Commons.Color.urgent : root.accent
+                    bordered: true
+                    enabled: lfsPatternInput.text.trim().length > 0 && root.service && !root.service.localActing
+                    text: root.pendingLfsMigrate === (root.selected ? root.selected.path + ":" + lfsPatternInput.text.trim() : "")
+                      ? strings.t("local.lfsConfirm").arg(lfsPatternInput.text.trim())
+                      : strings.t("local.lfsMigrate")
+                    onClicked: root.migrateLfs(root.selected)
+                  }
                 }
               }
             }

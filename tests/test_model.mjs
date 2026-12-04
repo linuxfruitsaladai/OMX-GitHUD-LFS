@@ -72,4 +72,32 @@ assert.equal(pal.bgCss, "rgb(6,6,12)");
 const wm = Pixel.buildWordmarkPixels(Pixel.buildHashNoise(Pixel.HASH_SEED));
 assert.ok(wm.length > 50);
 
+// 6. Roadmap helpers: inspectors, logs, quiet hours, goals, batches, staleness
+assert.equal(JSON.stringify(Model.rowReference({ url: "https://github.com/octo/repo/pull/42" })), JSON.stringify({ repo: "octo/repo", number: 42, key: "octo/repo#42" }));
+assert.equal(Model.rowReference({ url: "https://github.com/octo/repo/issues" }), null);
+const det = Model.normalizeDetail({ detail: {
+  repo: "octo/repo", number: 7, kind: "pr", title: "<b>Fix</b>", url: "https://github.com/octo/repo/pull/7",
+  state: "OPEN", body: "hello", comments: 3, labels: [{ name: "bug", color: "ff0000" }],
+  assignees: ["alice"], mergeable: "MERGEABLE", mergeState: "CLEAN", review: "APPROVED",
+  readiness: "ready", checks: "SUCCESS", reviews: [{ author: "bob", state: "APPROVED", at: "2026-12-01T00:00:00Z" }],
+  additions: 4, deletions: 2, files: 1, commitCount: 2, head: "feat", base: "main"
+} });
+assert.equal(det.title, "bFix/b");
+assert.equal(det.kind, "pr");
+assert.equal(det.state, "open");
+assert.equal(det.labels[0].color, "ff0000");
+const logs = Model.normalizeLogs({ logs: { repo: "octo/repo", runId: 9, job: "test", lines: ["a\x00b", "<x>"], available: true, error: "" } });
+assert.equal(logs.available, true);
+assert.deepEqual(Array.from(logs.lines), ["a b", "x"]);
+assert.equal(Model.quietHoursActive(new Date(2026, 0, 1, 23, 0), "22:00", "07:00"), true);
+assert.equal(Model.quietHoursActive(new Date(2026, 0, 1, 12, 0), "22:00", "07:00"), false);
+assert.equal(Model.quietHoursActive(new Date(2026, 0, 1, 6, 30), "22:00", "07:00"), true);
+assert.equal(Model.goalProgress({ commits: 8 }, 10).pct, 0.8);
+assert.equal(Model.goalProgress({ commits: 8 }, 10).remaining, 2);
+assert.equal(Model.compareDelta(12, 10).pct, 20);
+assert.deepEqual(Array.from(Model.batchTargets(repos, "pull")), ["/c"]);
+assert.equal(Model.staleAfter(0, 1000, 60000), true);
+assert.equal(Model.clampScale(3), 1.3);
+assert.ok(Model.paletteNames().indexOf("hackerman") >= 0);
+
 console.log("MODEL_TESTS_OK");

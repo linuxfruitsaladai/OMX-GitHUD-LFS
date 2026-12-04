@@ -20,7 +20,72 @@ Item {
 
   property string subTab: "running"
   property string expandedKey: ""
+  property string logsKey: ""
+  property string pendingAction: ""
+  property int selectedIndex: -1
   property string repoQuery: ""
+
+  function activeList() {
+    return subTab === "running" ? liveRuns : recentRuns
+  }
+
+  function moveSelection(delta) {
+    var list = activeList()
+    if (list.length === 0) return
+    if (selectedIndex < 0) selectedIndex = 0
+    else selectedIndex = Math.max(0, Math.min(list.length - 1, selectedIndex + delta))
+    runList.currentIndex = selectedIndex
+    runList.positionViewAtIndex(selectedIndex, ListView.Contain)
+  }
+
+  function currentRun() {
+    var list = activeList()
+    return selectedIndex >= 0 && selectedIndex < list.length ? list[selectedIndex] : null
+  }
+
+  function activateSelection() {
+    var run = currentRun()
+    if (!run) { moveSelection(1); return }
+    if (expandedKey === run.key) expandedKey = ""
+    else {
+      expandedKey = run.key
+      if (service) service.fetchRunJobs(run)
+    }
+  }
+
+  function dismissOverlay() {
+    if (logsKey !== "") { logsKey = ""; return true }
+    if (pendingAction !== "") { pendingAction = ""; return true }
+    if (expandedKey !== "") { expandedKey = ""; return true }
+    return false
+  }
+
+  function requestRunAction(action, run) {
+    if (!service || !run) return
+    var token = run.key + ":" + action
+    if (pendingAction === token) {
+      pendingAction = ""
+      service.controlRun(action, run.repo, run.id)
+    } else {
+      pendingAction = token
+    }
+  }
+
+  function toggleLogs(run) {
+    if (logsKey === run.key) { logsKey = ""; return }
+    logsKey = run.key
+    expandedKey = run.key
+    if (service) {
+      if (!service.runJobs[run.key]) service.fetchRunJobs(run)
+      if (!service.failedLogs[run.key]) service.fetchFailedLogs(run.repo, run.id)
+    }
+  }
+
+  onSubTabChanged: {
+    selectedIndex = -1
+    logsKey = ""
+    pendingAction = ""
+  }
 
   readonly property var st: service ? service.actionsState : Model.emptyActionsState()
   readonly property var activeRuns: service ? service.activeActionsRuns : []
@@ -131,15 +196,22 @@ Item {
       }
     }
 
-    // Auth / problem banner
+    // Auth / problem banner. Fade first, then collapse, so a sign-in prompt
+    // never makes the run list jump while the banner is still visible.
     Rectangle {
-      visible: !!(root.service && (root.service.actionsProblem === "auth" || root.service.actionsProblem === "missing"))
+      readonly property bool needed: !!(root.service && (root.service.actionsProblem === "auth" || root.service.actionsProblem === "missing"))
+      visible: opacity > 0.01
+      opacity: needed ? 1 : 0
       Layout.fillWidth: true
-      implicitHeight: Commons.Style.space(38)
+      implicitHeight: needed ? Commons.Style.space(38) : 0
+      clip: true
       radius: Commons.Style.cornerRadius
       color: Qt.alpha(Commons.Color.urgent, 0.12)
       border.width: 1
       border.color: Qt.alpha(Commons.Color.urgent, 0.5)
+      Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(160); easing.type: Easing.OutCubic } }
+      Behavior on implicitHeight { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+      Behavior on border.color { ColorAnimation { duration: Commons.Style.duration(160) } }
 
       RowLayout {
         anchors.fill: parent
@@ -160,8 +232,20 @@ Item {
       }
     }
 
+    // Run control feedback (cancel / rerun requests)
+    PlainText {
+      visible: !!(root.service && (root.service.runActionMessage !== "" || root.service.runActionError !== ""))
+      Layout.fillWidth: true
+      font.pixelSize: Commons.Style.space(11)
+      color: root.service && root.service.runActionError !== "" ? Commons.Color.urgent : (root.service ? root.service.successColor : root.accent)
+      text: root.service && root.service.runActionError !== ""
+        ? strings.t("actions.runError").arg(root.service.runActionError)
+        : (root.service ? strings.t("actions.runMessage").arg(root.service.runActionMessage) : "")
+    }
+
     // RUNNING & RECENT RUNS VIEW
     ListView {
+      id: runList
       visible: root.subTab !== "repos"
       Layout.fillWidth: true
       Layout.fillHeight: true
@@ -170,25 +254,44 @@ Item {
       model: root.subTab === "running" ? root.liveRuns : root.recentRuns
       Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
 
+      add: Transition {
+        NumberAnimation { properties: "opacity"; from: 0; to: 1; duration: Commons.Style.duration(180); easing.type: Easing.OutCubic }
+        NumberAnimation { properties: "y"; from: Commons.Style.space(7); to: 0; duration: Commons.Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+      }
+      displaced: Transition {
+        NumberAnimation { properties: "y"; duration: Commons.Style.duration(160); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+      }
+      remove: Transition {
+        NumberAnimation { properties: "opacity"; to: 0; duration: Commons.Style.duration(120); easing.type: Easing.OutCubic }
+      }
+
       delegate: Rectangle {
         id: runCard
         required property var modelData
+        required property int index
         readonly property string ph: Model.phase(modelData)
         readonly property bool isWatched: !!(root.st.watched && root.st.watched[modelData.key])
         readonly property bool isExpanded: root.expandedKey === modelData.key
+        readonly property bool isSelected: root.selectedIndex === index
+        readonly property bool logsOpen: root.logsKey === modelData.key
         readonly property var jobInfo: root.service && root.service.runJobs ? root.service.runJobs[modelData.key] : null
+        readonly property var logInfo: root.service && root.service.failedLogs ? root.service.failedLogs[modelData.key] : null
+        readonly property bool failed: ph === "failed"
 
         width: ListView.view.width - Commons.Style.space(8)
         implicitHeight: runCol.implicitHeight + Commons.Style.space(16)
         radius: Commons.Style.cornerRadius
-        color: Qt.alpha(root.ink, runHover.containsMouse ? 0.085 : 0.04)
+        color: Qt.alpha(isSelected ? root.accent : root.ink, isSelected ? 0.11 : (runHover.containsMouse ? 0.085 : 0.04))
         border.width: 1
-        border.color: Qt.alpha(root.statusColor(ph), isExpanded || runHover.containsMouse ? 0.65 : 0.25)
+        border.color: Qt.alpha(root.statusColor(ph), isSelected || isExpanded || runHover.containsMouse ? 0.65 : 0.25)
+        Accessible.role: Accessible.ListItem
+        Accessible.name: modelData.repo + " " + modelData.name + " " + ph
 
         Behavior on implicitHeight {
-          NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+          NumberAnimation { duration: Commons.Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
         }
         Behavior on color { ColorAnimation { duration: Commons.Style.duration(130) } }
+        Behavior on border.color { ColorAnimation { duration: Commons.Style.duration(160) } }
 
         ColumnLayout {
           id: runCol
@@ -208,6 +311,7 @@ Item {
               implicitHeight: implicitWidth
               radius: implicitWidth / 2
               color: root.statusColor(runCard.ph)
+              Behavior on color { ColorAnimation { duration: Commons.Style.duration(200) } }
               SequentialAnimation on opacity {
                 running: root.active && !Commons.Style.reduceMotion && (runCard.ph === "running" || runCard.ph === "waiting")
                 loops: Animation.Infinite
@@ -272,6 +376,46 @@ Item {
             }
 
             Ui.Button {
+              visible: runCard.failed
+              foreground: root.ink
+              accent: root.accent
+              bordered: true
+              selected: runCard.logsOpen
+              text: strings.t("actions.logs")
+              onClicked: root.toggleLogs(modelData)
+            }
+
+            Ui.Button {
+              visible: runCard.ph === "running" || runCard.ph === "waiting"
+              foreground: root.pendingAction === (modelData.key + ":cancel") ? Commons.Color.urgent : root.ink
+              accent: root.pendingAction === (modelData.key + ":cancel") ? Commons.Color.urgent : root.accent
+              bordered: true
+              text: root.pendingAction === (modelData.key + ":cancel") ? strings.t("actions.confirmCancel") : strings.t("actions.cancel")
+              enabled: !root.service || !root.service.runControlBusy
+              onClicked: root.requestRunAction("cancel", modelData)
+            }
+
+            Ui.Button {
+              visible: !runCard.failed && runCard.ph !== "running" && runCard.ph !== "waiting" && root.subTab === "recent"
+              foreground: root.ink
+              accent: root.accent
+              bordered: true
+              text: root.pendingAction === (modelData.key + ":rerun") ? strings.t("actions.confirmRerun") : strings.t("actions.rerun")
+              enabled: !root.service || !root.service.runControlBusy
+              onClicked: root.requestRunAction("rerun", modelData)
+            }
+
+            Ui.Button {
+              visible: runCard.failed
+              foreground: root.pendingAction === (modelData.key + ":rerun-failed-jobs") ? Commons.Color.urgent : root.ink
+              accent: root.pendingAction === (modelData.key + ":rerun-failed-jobs") ? Commons.Color.urgent : root.accent
+              bordered: true
+              text: root.pendingAction === (modelData.key + ":rerun-failed-jobs") ? strings.t("actions.confirmRerunFailed") : strings.t("actions.rerunFailed")
+              enabled: !root.service || !root.service.runControlBusy
+              onClicked: root.requestRunAction("rerun-failed-jobs", modelData)
+            }
+
+            Ui.Button {
               foreground: root.ink
               accent: root.accent
               bordered: true
@@ -295,13 +439,19 @@ Item {
             }
           }
 
-          // Smooth expandable Job Details list
+          // Smooth expandable Job Details list. The fade finishes before the
+          // ColumnLayout stops reporting height, so expanding and collapsing
+          // both read as one continuous motion.
           ColumnLayout {
-            visible: runCard.isExpanded
+            visible: runCard.isExpanded || opacity > 0.01
             Layout.fillWidth: true
             spacing: Commons.Style.space(4)
             opacity: runCard.isExpanded ? 1 : 0
-            Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(160) } }
+            transform: Translate {
+              y: runCard.isExpanded ? 0 : -Commons.Style.space(3)
+              Behavior on y { NumberAnimation { duration: Commons.Style.duration(190); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+            }
+            Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(170); easing.type: Easing.OutCubic } }
 
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Qt.alpha(root.ink, 0.12) }
 
@@ -337,6 +487,81 @@ Item {
               }
             }
           }
+
+          // Failed-job log tail with explicit rerun-failed action.
+          Rectangle {
+            visible: runCard.logsOpen
+            Layout.fillWidth: true
+            implicitHeight: logCol.implicitHeight + Commons.Style.space(12)
+            radius: Commons.Style.cornerRadius
+            color: Qt.alpha(root.ink, 0.055)
+            border.width: 1
+            border.color: Qt.alpha(root.failed ? Commons.Color.urgent : root.ink, 0.3)
+
+            ColumnLayout {
+              id: logCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Commons.Style.space(6)
+              spacing: Commons.Style.space(3)
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Commons.Style.space(6)
+                PlainText {
+                  Layout.fillWidth: true
+                  font.bold: true
+                  font.pixelSize: Commons.Style.space(10)
+                  color: root.muted
+                  text: strings.t("actions.logTail")
+                }
+                PlainText {
+                  visible: !runCard.logInfo
+                  font.pixelSize: Commons.Style.space(10)
+                  color: root.muted
+                  text: strings.t("actions.loadingLogs")
+                }
+                Ui.Button {
+                  visible: root.pendingAction === (modelData.key + ":rerun-failed-jobs")
+                  text: strings.t("quick.confirm")
+                  foreground: Commons.Color.urgent
+                  accent: Commons.Color.urgent
+                  bordered: true
+                  onClicked: root.requestRunAction("rerun-failed-jobs", modelData)
+                }
+              }
+
+              PlainText {
+                visible: !!(runCard.logInfo && runCard.logInfo.error && !runCard.logInfo.available)
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                elide: Text.ElideNone
+                font.pixelSize: Commons.Style.space(10)
+                color: Commons.Color.urgent
+                text: runCard.logInfo ? strings.t("actions.logError").arg(runCard.logInfo.error) : ""
+              }
+
+              Repeater {
+                model: runCard.logInfo && runCard.logInfo.available ? runCard.logInfo.lines : []
+                PlainText {
+                  required property string modelData
+                  Layout.fillWidth: true
+                  font.family: "monospace"
+                  font.pixelSize: Commons.Style.space(9)
+                  color: root.muted
+                  text: modelData
+                }
+              }
+
+              PlainText {
+                visible: !!(runCard.logInfo && !runCard.logInfo.available && !runCard.logInfo.error)
+                font.pixelSize: Commons.Style.space(10)
+                color: root.muted
+                text: strings.t("actions.noLogs")
+              }
+            }
+          }
         }
 
         MouseArea {
@@ -344,6 +569,8 @@ Item {
           anchors.fill: parent
           z: -1
           hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.selectedIndex = index
         }
       }
 

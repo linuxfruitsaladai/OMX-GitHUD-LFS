@@ -1,5 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Window
+import Quickshell
 import qs.Commons as Commons
 import qs.Ui as Ui
 import "Model.js" as Model
@@ -20,35 +22,98 @@ FocusScope {
   property bool expandAll: false
   property bool settingsOpen: false
 
+  readonly property var tabIds: ["overview", "queues", "actions", "traffic", "local"]
+  readonly property int activeTabIndex: Math.max(0, tabIds.indexOf(tab))
+  // Panel chrome fades and lifts in as one piece; the tab deck below does the
+  // directional cross-slide. Keeping this separate avoids double-fading the
+  // whole panel when KeyboardPanel is already animating its own open.
+  property real chromeReveal: panelOpen ? 1 : 0
+  Behavior on chromeReveal {
+    NumberAnimation { duration: Commons.Style.duration(220); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+  }
+
   readonly property bool autoExpand: service ? service.setting("autoExpandLayout", true) !== false : true
   readonly property bool showWordmark: service ? service.setting("showWordmark", true) !== false : true
   readonly property color ink: Commons.Color.popups.text
-  readonly property color muted: Qt.alpha(ink, 0.58)
+  readonly property color muted: Qt.alpha(ink, service && service.highContrast ? 0.82 : 0.58)
   readonly property color accent: Commons.Color.accent
+  readonly property real density: service ? service.densityScale : 1
+  readonly property bool textFieldFocused: {
+    var win = Window.window
+    var item = win ? win.activeFocusItem : null
+    return !!item && typeof item.text === "string"
+  }
+
+  function copyText(value) {
+    var text = String(value || "")
+    if (text) Quickshell.execDetached(["wl-copy", text])
+  }
+
+  function dismissActiveOverlay() {
+    if (tab === "queues" && queuesTab.dismissOverlay()) return true
+    if (tab === "actions" && actionsTab.dismissOverlay()) return true
+    if (tab === "local" && localTab.dismissOverlay()) return true
+    return false
+  }
+
+  function moveSelection(delta) {
+    if (tab === "queues") queuesTab.moveSelection(delta)
+    else if (tab === "actions") actionsTab.moveSelection(delta)
+    else if (tab === "local") localTab.moveSelection(delta)
+  }
+
+  function activateSelection() {
+    if (tab === "queues") queuesTab.activateSelection()
+    else if (tab === "actions") actionsTab.activateSelection()
+    else if (tab === "local") localTab.activateSelection()
+  }
+
+  function tabIndex(id) {
+    var idx = tabIds.indexOf(id)
+    return idx < 0 ? 0 : idx
+  }
+
+  // Incoming tabs enter from the direction of travel; outgoing tabs leave the
+  // opposite way. Comparing indexes keeps the motion correct in both
+  // directions without storing a previous-tab property.
+  function slideOffset(id) {
+    var delta = tabIndex(id) - activeTabIndex
+    if (delta === 0) return 0
+    return delta < 0 ? Commons.Style.space(-10) : Commons.Style.space(10)
+  }
+
+  function selectTab(id) {
+    if (!id || id === tab) return
+    tab = id
+    pixelField.triggerPulse(false)
+  }
 
   // Smooth auto-expanding horizontal & vertical dimensions based on active view & data
-  readonly property real desiredWidth: {
+  readonly property real baseWidth: {
     if (expandAll) return Commons.Style.space(1160)
     if (!autoExpand) return Commons.Style.space(700)
     if (tab === "traffic") return Commons.Style.space(980)
     if (tab === "local") return localTab.hasInspector ? Commons.Style.space(980) : Commons.Style.space(720)
-    if (tab === "actions") return Commons.Style.space(860)
-    if (tab === "queues") return Commons.Style.space(760)
+    if (tab === "actions") return Commons.Style.space(880)
+    if (tab === "queues") return Commons.Style.space(820)
     return Commons.Style.space(740)
   }
 
-  readonly property real desiredHeight: {
+  readonly property real baseHeight: {
     var headerH = headerRow.implicitHeight + tabBar.implicitHeight + settingsDrawer.implicitHeight + footerRow.implicitHeight + Commons.Style.space(48)
     if (expandAll) return Commons.Style.space(820)
     if (!autoExpand) return Commons.Style.space(560)
     if (tab === "overview") return Math.max(Commons.Style.space(510), headerH + Commons.Style.space(360))
     if (tab === "traffic") return Math.max(Commons.Style.space(560), headerH + Commons.Style.space(420))
     if (tab === "local") return Math.max(Commons.Style.space(540), headerH + Commons.Style.space(400))
-    if (tab === "actions") return Math.max(Commons.Style.space(500), headerH + Commons.Style.space(360))
+    if (tab === "actions") return Math.max(Commons.Style.space(520), headerH + Commons.Style.space(380))
     return Math.max(Commons.Style.space(520), headerH + Commons.Style.space(380))
   }
 
-  readonly property real maxPanelHeight: expandAll ? Commons.Style.space(860) : Commons.Style.space(720)
+  readonly property real desiredWidth: Math.round(baseWidth * density)
+  readonly property real desiredHeight: Math.round(baseHeight * density)
+
+  readonly property real maxPanelHeight: Math.round((expandAll ? Commons.Style.space(860) : Commons.Style.space(720)) * density)
 
   implicitHeight: desiredHeight
 
@@ -79,7 +144,7 @@ FocusScope {
 
   Keys.onEscapePressed: {
     if (settingsOpen) settingsOpen = false
-    else dismissed()
+    else if (!dismissActiveOverlay()) dismissed()
   }
 
   Keys.onPressed: function(event) {
@@ -91,15 +156,35 @@ FocusScope {
       pixelField.triggerPulse(false)
       event.accepted = true
     } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
-      tab = "queues"
+      selectTab("queues")
       queuesTab.focusSearch()
       event.accepted = true
+    } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Tab) {
+      var count = tabIds.length
+      var next = (activeTabIndex + (event.modifiers & Qt.ShiftModifier ? count - 1 : 1)) % count
+      selectTab(tabIds[next])
+      event.accepted = true
     } else if (event.modifiers & Qt.AltModifier) {
-      if (event.key === Qt.Key_1) { tab = "overview"; event.accepted = true }
-      else if (event.key === Qt.Key_2) { tab = "queues"; event.accepted = true }
-      else if (event.key === Qt.Key_3) { tab = "actions"; event.accepted = true }
-      else if (event.key === Qt.Key_4) { tab = "traffic"; event.accepted = true }
-      else if (event.key === Qt.Key_5) { tab = "local"; event.accepted = true }
+      if (event.key === Qt.Key_1) { selectTab("overview"); event.accepted = true }
+      else if (event.key === Qt.Key_2) { selectTab("queues"); event.accepted = true }
+      else if (event.key === Qt.Key_3) { selectTab("actions"); event.accepted = true }
+      else if (event.key === Qt.Key_4) { selectTab("traffic"); event.accepted = true }
+      else if (event.key === Qt.Key_5) { selectTab("local"); event.accepted = true }
+    } else if (!textFieldFocused) {
+      if (event.key === Qt.Key_J || event.key === Qt.Key_Down) {
+        moveSelection(1)
+        event.accepted = true
+      } else if (event.key === Qt.Key_K || event.key === Qt.Key_Up) {
+        moveSelection(-1)
+        event.accepted = true
+      } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+        activateSelection()
+        event.accepted = true
+      } else if (event.key === Qt.Key_Slash) {
+        if (tab === "queues") queuesTab.focusSearch()
+        else if (tab === "local") localTab.focusSearch()
+        event.accepted = true
+      }
     }
   }
 
@@ -124,6 +209,7 @@ FocusScope {
     anchors.fill: parent
     active: root.panelOpen
     showWordmark: root.showWordmark
+    paletteName: root.service ? root.service.pixelPalette : ""
     z: 0
   }
 
@@ -151,7 +237,10 @@ FocusScope {
 
   ColumnLayout {
     id: mainLayout
-    anchors.fill: parent
+    width: parent.width / root.density
+    height: parent.height / root.density
+    scale: root.density
+    transformOrigin: Item.TopLeft
     z: 1
     spacing: Commons.Style.space(10)
 
@@ -161,18 +250,16 @@ FocusScope {
       Layout.fillWidth: true
       Layout.topMargin: root.showWordmark ? Commons.Style.space(18) : 0
       spacing: Commons.Style.space(8)
+      opacity: root.chromeReveal
+      transform: Translate { y: (1 - root.chromeReveal) * Commons.Style.space(4) }
 
       ColumnLayout {
         Layout.fillWidth: true
         spacing: 2
         RowLayout {
           spacing: Commons.Style.space(8)
-          PlainText {
-            font.bold: true
-            font.pixelSize: Commons.Style.space(18)
-            text: "OMX-GitHUD-LFS"
-          }
-          // Live pulsing activity indicator
+          // The only wordmark is the etched OMX·GITHUD PixelField above; this
+          // row deliberately carries live status instead of repeating a name.
           Rectangle {
             implicitWidth: Commons.Style.space(8)
             implicitHeight: implicitWidth
@@ -191,6 +278,13 @@ FocusScope {
             font.pixelSize: Commons.Style.space(12)
             color: root.muted
             text: root.service && root.service.login ? "@" + root.service.login : strings.t("account")
+          }
+          PlainText {
+            visible: !!(root.service && (root.service.anyBusy || root.service.hasUrgentAlert))
+            font.pixelSize: Commons.Style.space(11)
+            color: root.service && root.service.hasUrgentAlert ? Commons.Color.urgent : root.accent
+            text: root.service && root.service.hasUrgentAlert ? strings.t("header.attention")
+              : (root.service && root.service.anyBusy ? strings.t("header.syncing") : "")
           }
         }
       }
@@ -241,11 +335,50 @@ FocusScope {
       onStyleChanged: function(k, v) { root.styleChanged(k, v) }
     }
 
+    // Offline snapshot notice. The banner collapses after the refresh clears
+    // the stale state instead of making the whole tab deck jump.
+    Rectangle {
+      readonly property bool needed: !!(root.service && root.service.reportStale)
+      visible: opacity > 0.01
+      opacity: needed ? 1 : 0
+      Layout.fillWidth: true
+      implicitHeight: needed ? Commons.Style.space(34) : 0
+      clip: true
+      radius: Commons.Style.cornerRadius
+      color: Qt.alpha(root.service ? root.service.warningColor : root.accent, 0.12)
+      border.width: 1
+      border.color: Qt.alpha(root.service ? root.service.warningColor : root.accent, 0.45)
+      Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(170); easing.type: Easing.OutCubic } }
+      Behavior on implicitHeight { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+
+      RowLayout {
+        anchors.fill: parent
+        anchors.margins: Commons.Style.space(8)
+        spacing: Commons.Style.space(8)
+        Accessible.role: Accessible.AlertMessage
+        Accessible.name: staleText.text
+        PlainText {
+          id: staleText
+          Layout.fillWidth: true
+          font.pixelSize: Commons.Style.space(11)
+          color: root.service ? root.service.warningColor : root.accent
+          text: strings.t("header.stale").arg(Model.snapshotAge(root.service ? root.service.reportLoadedAt : 0, root.service ? root.service.clockNow : 0))
+        }
+        Ui.Button {
+          foreground: root.ink; accent: root.accent; bordered: true
+          text: strings.t("refresh")
+          onClicked: root.refreshAll()
+        }
+      }
+    }
+
     // Animated Top-Level HUD Navigation Tabs with Sliding Active Indicator
     Item {
       id: tabBar
       Layout.fillWidth: true
       implicitHeight: tabRow.implicitHeight + Commons.Style.space(6)
+      opacity: root.chromeReveal
+      transform: Translate { y: (1 - root.chromeReveal) * Commons.Style.space(3) }
 
       readonly property var tabDefs: [
         { id: "overview", glyph: "󰣖", label: strings.t("hud.tab.overview"), badge: 0 },
@@ -270,10 +403,9 @@ FocusScope {
             bordered: true
             selected: root.tab === modelData.id
             text: modelData.glyph + " " + modelData.label + (modelData.badge > 0 ? " (" + Commons.I18n.formatNumber(modelData.badge) + ")" : "")
-            onClicked: {
-              root.tab = modelData.id
-              pixelField.triggerPulse(false)
-            }
+            Accessible.role: Accessible.PageTab
+            Accessible.name: modelData.label
+            onClicked: root.selectTab(modelData.id)
           }
         }
       }
@@ -322,9 +454,11 @@ FocusScope {
         accent: root.accent
         visible: opacity > 0.01
         opacity: root.tab === "overview" ? 1 : 0
-        x: root.tab === "overview" ? 0 : Commons.Style.space(-8)
-        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.OutCubic } }
-        Behavior on x { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        x: root.slideOffset("overview")
+        scale: root.tab === "overview" ? 1 : 0.985
+        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(190); easing.type: Easing.OutCubic } }
+        Behavior on x { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        Behavior on scale { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
         onOpenUrl: function(u) { root.openWebUrl(u) }
         onRippleAt: function(px, py, err) { pixelField.triggerRipple(px, py, err) }
       }
@@ -339,10 +473,13 @@ FocusScope {
         accent: root.accent
         visible: opacity > 0.01
         opacity: root.tab === "queues" ? 1 : 0
-        x: root.tab === "queues" ? 0 : Commons.Style.space(8)
-        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.OutCubic } }
-        Behavior on x { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        x: root.slideOffset("queues")
+        scale: root.tab === "queues" ? 1 : 0.985
+        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(190); easing.type: Easing.OutCubic } }
+        Behavior on x { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        Behavior on scale { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
         onOpenUrl: function(u) { root.openWebUrl(u) }
+        onCopyText: function(t) { root.copyText(t) }
         onRippleAt: function(px, py, err) { pixelField.triggerRipple(px, py, err) }
       }
 
@@ -356,9 +493,11 @@ FocusScope {
         accent: root.accent
         visible: opacity > 0.01
         opacity: root.tab === "actions" ? 1 : 0
-        x: root.tab === "actions" ? 0 : Commons.Style.space(8)
-        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.OutCubic } }
-        Behavior on x { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        x: root.slideOffset("actions")
+        scale: root.tab === "actions" ? 1 : 0.985
+        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(190); easing.type: Easing.OutCubic } }
+        Behavior on x { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        Behavior on scale { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
         onOpenUrl: function(u) { root.openWebUrl(u) }
         onRippleAt: function(px, py, err) { pixelField.triggerRipple(px, py, err) }
       }
@@ -374,9 +513,11 @@ FocusScope {
         accent: root.accent
         visible: opacity > 0.01
         opacity: root.tab === "traffic" ? 1 : 0
-        x: root.tab === "traffic" ? 0 : Commons.Style.space(8)
-        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.OutCubic } }
-        Behavior on x { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        x: root.slideOffset("traffic")
+        scale: root.tab === "traffic" ? 1 : 0.985
+        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(190); easing.type: Easing.OutCubic } }
+        Behavior on x { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        Behavior on scale { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
         onOpenUrl: function(u) { root.openWebUrl(u) }
         onSaveSettings: function(c) { root.saveSettings(c) }
         onRippleAt: function(px, py, err) { pixelField.triggerRipple(px, py, err) }
@@ -393,9 +534,11 @@ FocusScope {
         accent: root.accent
         visible: opacity > 0.01
         opacity: root.tab === "local" ? 1 : 0
-        x: root.tab === "local" ? 0 : Commons.Style.space(8)
-        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.OutCubic } }
-        Behavior on x { NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        x: root.slideOffset("local")
+        scale: root.tab === "local" ? 1 : 0.985
+        Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(190); easing.type: Easing.OutCubic } }
+        Behavior on x { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
+        Behavior on scale { NumberAnimation { duration: Commons.Style.duration(210); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut } }
         onOpenUrl: function(u) { root.openWebUrl(u) }
         onSaveSettings: function(c) { root.saveSettings(c) }
         onRippleAt: function(px, py, err) { pixelField.triggerRipple(px, py, err) }
@@ -407,6 +550,8 @@ FocusScope {
       id: footerRow
       Layout.fillWidth: true
       spacing: Commons.Style.space(10)
+      opacity: root.chromeReveal
+      transform: Translate { y: (1 - root.chromeReveal) * Commons.Style.space(2) }
 
       PlainText {
         Layout.fillWidth: true

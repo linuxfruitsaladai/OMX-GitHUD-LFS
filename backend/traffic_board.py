@@ -21,11 +21,14 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import csv
 import getpass
 import http.client
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -87,14 +90,89 @@ def _token_available() -> bool:
     return bool(clean_token(os.environ.get("GITHUB_TOKEN", ""))) or TOKEN_FILE.exists() or bool(_gh_cli_token())
 
 
+def _require_private_token(fd: int, *, warn: bool = False) -> None:
+    """Require owner-only (0600) permissions on an open token file.
+
+    ``os.open(..., 0o600)`` only applies the mode when the file is created; a
+    token left by an older setup can still be 0644 (or worse). Tighten it
+    through the already-open descriptor *before* reading or writing the secret,
+    so there is no window in which the token sits in a group/world-readable
+    file, and refuse anything that is not a regular file owned by this user.
+    """
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(f"Refusing to use {TOKEN_FILE}: not a regular file.")
+    if st.st_uid != os.geteuid():
+        sys.exit(f"Refusing to use {TOKEN_FILE}: not owned by the current user.")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError as e:
+            sys.exit(f"Refusing to use {TOKEN_FILE}: cannot require owner-only permissions: {e}")
+        print(f"Tightened {TOKEN_FILE} permissions from {mode:04o} to 0600.")
+        if warn:
+            print("If other users could read it, rotate the saved GitHub token.")
+
+
+def _read_saved_token() -> str:
+    """Read TOKEN_FILE only after enforcing owner-only permissions on it."""
+    # O_NONBLOCK keeps a FIFO/socket swapped in at the path from blocking the
+    # open; the fstat check below then rejects it before any bytes are read.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(TOKEN_FILE, flags)
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        sys.exit(f"Could not open {TOKEN_FILE}: {e}")
+    try:
+        _require_private_token(fd, warn=True)
+        f = os.fdopen(fd, "r", encoding="utf-8")
+        fd = -1
+        with f:
+            return f.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _save_token(token: str) -> None:
+    """Store the token with owner-only permissions from the first written byte."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+    # No O_TRUNC here: validate and chmod the existing file before changing any
+    # of its contents, so a non-regular/unowned file is rejected first.
+    flags = (os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(TOKEN_FILE, flags, 0o600)
+    except OSError as e:
+        sys.exit(f"Could not open {TOKEN_FILE} for writing: {e}")
+    try:
+        # Tighten a pre-existing loose file BEFORE writing the secret. The mode
+        # passed to os.open above only takes effect when the file is new.
+        _require_private_token(fd, warn=True)
+        os.ftruncate(fd, 0)
+        f = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        with f:
+            f.write(token + "\n")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def saved_token() -> tuple[str, str]:
     token = clean_token(os.environ.get("GITHUB_TOKEN", ""))
     if token:
         return token, "env"
-    if TOKEN_FILE.exists():
-        token = clean_token(TOKEN_FILE.read_text(encoding="utf-8"))
-        if token:
-            return token, "file"
+    token = clean_token(_read_saved_token())
+    if token:
+        return token, "file"
     token = _gh_cli_token()
     if token:
         return token, "gh"
@@ -118,13 +196,7 @@ def load_token(save: bool) -> tuple[str, str]:
     if token != raw.strip():
         print("Note: stripped terminal paste artifacts (escape/control chars) from the pasted token.")
     if save:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        # Create with 0600 directly (no world-readable window), and enforce 0600
-        # even if the file already existed with looser perms.
-        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(token + "\n")
-        os.chmod(TOKEN_FILE, 0o600)
+        _save_token(token)
         print(f"Token saved to {TOKEN_FILE} (chmod 600).")
     return token, "prompt"
 
@@ -228,6 +300,24 @@ class GitHub:
         if token:
             self._headers["Authorization"] = f"Bearer {token}"
         self._pacer = Pacer(REQUESTS_PER_MINUTE)
+        self.budget = {"limit": 0, "remaining": 0, "used": 0, "reset": 0}
+
+    def _note_budget(self, headers) -> None:
+        if headers is None:
+            return
+        try:
+            remaining = int(headers.get("X-RateLimit-Remaining") or 0)
+            limit = int(headers.get("X-RateLimit-Limit") or 0)
+            reset = int(headers.get("X-RateLimit-Reset") or 0)
+        except (TypeError, ValueError):
+            return
+        if limit > 0:
+            self.budget = {
+                "limit": limit,
+                "remaining": max(0, remaining),
+                "used": max(0, limit - remaining),
+                "reset": reset,
+            }
 
     def _send(self, req: urllib.request.Request) -> tuple[int, object, bytes | str]:
         for attempt in range(RETRIES + 1):
@@ -261,7 +351,8 @@ class GitHub:
         url = API + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
-        status, _, body = self._send(urllib.request.Request(url, headers=self._headers))
+        status, headers, body = self._send(urllib.request.Request(url, headers=self._headers))
+        self._note_budget(headers)
         if status == 0:
             return 0, {"message": f"network error: {body}"}
         if status < 300:
@@ -372,7 +463,8 @@ class GitHub:
         views = need(f"{base}/views")
         clones = need(f"{base}/clones")
         referrers = best_effort(f"{base}/popular/referrers")
-        return {"views": views, "clones": clones, "referrers": referrers}
+        paths = best_effort(f"{base}/popular/paths")
+        return {"views": views, "clones": clones, "referrers": referrers, "paths": paths}
 
     def open_pr_count(self, owner: str, repo: str):
         """Count open PRs (so issues = open_issues_count - PRs). None on failure.
@@ -543,6 +635,8 @@ def traffic_fields(t: dict) -> dict:
         },
         "referrers": [{"referrer": x["referrer"], "count": x["count"], "uniques": x["uniques"]}
                       for x in t["referrers"]],
+        "paths": [{"path": x.get("path") or x.get("title") or "", "count": x["count"], "uniques": x["uniques"]}
+                  for x in (t.get("paths") or []) if isinstance(x, dict) and "count" in x],
     }
 
 
@@ -642,6 +736,7 @@ def collect_light(gh: GitHub, owner: str, repos: list[dict],
             "views": {"count": 0, "uniques": 0, "daily": []},
             "clones": {"count": 0, "uniques": 0, "daily": []},
             "referrers": [],
+            "paths": [],
         }
     out: list[dict] = []
     with ThreadPoolExecutor(max_workers=4) as ex:   # gentle on the unauth limit
@@ -1292,6 +1387,72 @@ def api_failure(status: int, data: object) -> dict:
     return json_error("api-error", f"HTTP {status}: {message}")
 
 
+HISTORY_FILE = DATA_DIR / "history.json"
+HISTORY_KEEP = 120
+
+
+def load_history() -> list[dict]:
+    try:
+        raw = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    rows = []
+    for value in raw if isinstance(raw, list) else []:
+        if not isinstance(value, dict):
+            continue
+        day = str(value.get("date", ""))
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        rows.append({
+            "date": day,
+            "views": max(0, int(value.get("views") or 0)),
+            "clones": max(0, int(value.get("clones") or 0)),
+        })
+    rows.sort(key=lambda row: row["date"])
+    return rows[-HISTORY_KEEP:]
+
+
+def merge_history(history: list[dict], repos: list[dict]) -> list[dict]:
+    """Upsert the fetched per-day totals into the local 120-day series.
+
+    GitHub returns the same rolling 14-day window on every refresh, so the
+    observations are summed per date and then *replaced* (never added to the
+    stored value, which would double-count each poll). ``max`` keeps an older,
+    larger total when a repository was skipped on this run.
+    """
+    observed: dict[str, dict] = {}
+    for repo in repos:
+        for kind in ("views", "clones"):
+            for entry in ((repo.get(kind) or {}).get("daily") or []):
+                day = str(entry.get("date", ""))
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                    continue
+                row = observed.setdefault(day, {"date": day, "views": 0, "clones": 0})
+                row[kind] += max(0, int(entry.get("count") or 0))
+    merged = {row["date"]: row for row in history}
+    for day, row in observed.items():
+        existing = merged.get(day)
+        if existing:
+            existing["views"] = max(int(existing.get("views") or 0), row["views"])
+            existing["clones"] = max(int(existing.get("clones") or 0), row["clones"])
+        else:
+            merged[day] = row
+    rows = sorted(merged.values(), key=lambda row: row["date"])
+    return rows[-HISTORY_KEEP:]
+
+
+def write_history(rows: list[dict]) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        target = HISTORY_FILE
+        temp = target.with_suffix(".tmp")
+        temp.write_text(json.dumps(rows[-HISTORY_KEEP:], separators=(",", ":")), encoding="utf-8")
+        os.chmod(temp, 0o600)
+        temp.replace(target)
+    except OSError:
+        pass
+
+
 def traffic_json(args: argparse.Namespace) -> dict:
     token, _ = saved_token()
     if not token:
@@ -1310,7 +1471,7 @@ def traffic_json(args: argparse.Namespace) -> dict:
                         for r in own if isinstance(r.get("name"), str) and r["name"]),
                        key=lambda r: r["name"].lower())
     repos = pick_repos(own, args.repos)
-    requests = 1 + listed // 100 + 1 + 3 * len(repos)
+    requests = 1 + listed // 100 + 1 + 4 * len(repos)
     if args.confirm_above and requests >= args.confirm_above:
         return {
             "ok": False,
@@ -1321,11 +1482,17 @@ def traffic_json(args: argparse.Namespace) -> dict:
             "available": available,
         }
     collected, skipped = collect_traffic(gh, me["login"], repos, args.workers)
+    history = load_history()
+    if not args.repos:
+        history = merge_history(history, collected)
+        write_history(history)
     return {
         "ok": True,
         "user": me["login"],
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_days": 14,
+        "history": history[-90:],
+        "budget": gh.budget,
         "repos": collected,
         "skipped": skipped,
         "available": available,
@@ -1352,6 +1519,7 @@ def light_json(username: str) -> dict:
         "user": me["login"],
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "followers": me.get("followers", 0),
+        "budget": gh.budget,
         "repos": [{
             "name": r.get("name", ""),
             "stars": r.get("stargazers_count", 0),
@@ -1387,6 +1555,8 @@ def panel_report(path: Path, include_private: bool = False) -> dict:
         "light": light,
         "generated": generated.strftime("%Y-%m-%d %H:%M UTC"),
         "window_days": int(payload.get("window_days") or 14),
+        "history": payload.get("history") if isinstance(payload.get("history"), list) else [],
+        "budget": payload.get("budget") if isinstance(payload.get("budget"), dict) else {},
     }
     if light:
         data["followers"] = int(payload.get("followers") or 0)
@@ -1399,6 +1569,7 @@ def panel_report(path: Path, include_private: bool = False) -> dict:
             "views": {"count": 0, "uniques": 0, "daily": []},
             "clones": {"count": 0, "uniques": 0, "daily": []},
             "referrers": [],
+            "paths": [],
         } for r in repos]
         return data
     if not include_private:
@@ -1411,10 +1582,39 @@ def panel_report(path: Path, include_private: bool = False) -> dict:
         "clones": clean_series(r.get("clones")),
         "referrers": [{"referrer": str(x.get("referrer", "")), "count": int(x.get("count") or 0), "uniques": int(x.get("uniques") or 0)}
                       for x in (r.get("referrers") if isinstance(r.get("referrers"), list) else []) if isinstance(x, dict)],
+        "paths": [{"path": str(x.get("path", "")), "count": int(x.get("count") or 0), "uniques": int(x.get("uniques") or 0)}
+                  for x in (r.get("paths") if isinstance(r.get("paths"), list) else []) if isinstance(x, dict)],
     } for r in repos]
     data["skipped"] = [{"name": str(x.get("name", "")), "reason": str(x.get("reason", ""))}
                        for x in payload.get("skipped", []) if isinstance(x, dict)] if include_private else []
     return data
+
+
+def export_data(data: dict, out: Path, fmt: str) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if fmt == "json":
+        out.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return
+    fields = ["repo", "private", "stars", "views", "clones", "referrers", "paths"]
+    with out.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for repo in data.get("repos", []):
+            writer.writerow({
+                "repo": repo.get("name", ""),
+                "private": "yes" if repo.get("private") else "no",
+                "stars": repo.get("stars", 0),
+                "views": (repo.get("views") or {}).get("count", 0),
+                "clones": (repo.get("clones") or {}).get("count", 0),
+                "referrers": "; ".join(
+                    f"{row.get('referrer', '')} ({row.get('count', 0)})"
+                    for row in repo.get("referrers", [])[:8]
+                ),
+                "paths": "; ".join(
+                    f"{row.get('path', '')} ({row.get('count', 0)})"
+                    for row in repo.get("paths", [])[:8]
+                ),
+            })
 
 
 def run_json(args: argparse.Namespace) -> None:
@@ -1458,6 +1658,8 @@ def main() -> None:
                       help="render the HTML report from a file written by --json (no token, no network)")
     ap.add_argument("--include-private", action="store_true",
                     help="with --from-json: keep private repositories in the report (left out by default)")
+    ap.add_argument("--export", choices=("csv", "json"), default="",
+                    help="with --from-json: also write a CSV or JSON data export to --out")
     ap.add_argument("--confirm-above", type=int, default=0, metavar="N",
                     help="with --json: stop before loading traffic when it would take N or more API requests")
     args = ap.parse_args()
@@ -1473,6 +1675,10 @@ def main() -> None:
             sys.exit(f"Could not read {args.from_json}: {e}")
         out = Path(args.out).expanduser().resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
+        if args.export:
+            export_data(data, out, args.export)
+            print(f"Export: {out}")
+            return
         render(data, out)
         print(f"Report: {out}")
         if not args.no_open:

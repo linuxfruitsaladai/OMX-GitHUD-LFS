@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "linuxfruitsaladai.omx-githud-lfs",
   "name": "OMX-GitHUD-LFS",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "LinuxFruitSalad-HAZK",
   "license": "MIT",
-  "description": "Unified Git & GitHub command HUD combining activity heatmaps, queues, inbox, GitHub Actions CI, 14-day traffic analytics, and local Git/LFS repo management — tossed with LinuxFruitSalad-HAZK's animated Bayer-dithered PixelField and smooth auto-expanding vertical & horizontal layouts.",
+  "description": "Unified Git & GitHub command HUD combining activity heatmaps, queues, inbox, GitHub Actions CI, 14/30/90-day traffic analytics, and local Git/LFS repo management — tossed with LinuxFruitSalad-HAZK's animated Bayer-dithered PixelField and smooth auto-expanding vertical & horizontal layouts.",
   "homepage": "https://github.com/linuxfruitsaladai/OMX-GitHUD-LFS",
   "kinds": [
     "bar-widget",
@@ -54,10 +54,23 @@
       "trafficSelectedRepos": [],
       "trafficLightUser": "",
       "trafficLightUsers": [],
+      "trafficWindow": 14,
+      "trafficTtlMin": 60,
+      "barSparkline": true,
       "exportPrivate": false,
       "autoExpandLayout": true,
       "showWordmark": true,
-      "hideWhenQuiet": false
+      "hideWhenQuiet": false,
+      "densityScale": 1,
+      "highContrast": false,
+      "pixelPalette": "",
+      "weeklyGoal": 14,
+      "quietHoursEnabled": false,
+      "quietStart": "22:00",
+      "quietEnd": "07:00",
+      "notifyReview": true,
+      "notifyCi": true,
+      "notifyTraffic": true
     },
     "schema": [
       {

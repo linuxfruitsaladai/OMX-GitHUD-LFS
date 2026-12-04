@@ -840,6 +840,7 @@ Item {
   property var trafficConfirmInfo: null
   property string trafficConfirmation: ""
   property bool hasTrafficToken: false
+  property string pendingTrafficToken: ""
   property string trafficExportPath: ""
   property string trafficReportPath: ""
   property string trafficExportKind: "html"
@@ -887,14 +888,19 @@ Item {
   function saveTrafficToken(tok) {
     var clean = String(tok || "").trim()
     if (!/^[A-Za-z0-9_]{20,255}$/.test(clean)) return
+    if (tokenWriteProc.running) return
+    pendingTrafficToken = clean
+    // The secret arrives on stdin, never in argv (/proc/<pid>/cmdline).
     tokenWriteProc.command = [
-      "sh", "-c", "mkdir -p \"$1\" && chmod 700 \"$1\" && rm -f \"$1/token\" && umask 077 && printf '%s\\n' \"$2\" > \"$1/token\"",
-      "sh", trafficConfigDir, clean
+      "sh", "-c", "mkdir -p \"$1\" && chmod 700 \"$1\" && rm -f \"$1/token\" && umask 077 && cat > \"$1/token\"",
+      "sh", trafficConfigDir
     ]
     tokenWriteProc.running = true
   }
 
   function removeTrafficToken() {
+    if (tokenWriteProc.running) return
+    pendingTrafficToken = ""
     tokenWriteProc.command = ["rm", "-f", trafficConfigDir + "/token"]
     tokenWriteProc.running = true
   }
@@ -940,7 +946,15 @@ Item {
 
   Process {
     id: tokenWriteProc
+    stdinEnabled: true
+    onRunningChanged: {
+      if (!running || service.pendingTrafficToken === "") return
+      var token = service.pendingTrafficToken
+      service.pendingTrafficToken = ""
+      tokenWriteProc.write(token + "\n")
+    }
     onExited: function(code) {
+      service.pendingTrafficToken = ""
       service.probeTrafficToken()
       if (code === 0) service.trafficConfirmation = "Token updated"
     }

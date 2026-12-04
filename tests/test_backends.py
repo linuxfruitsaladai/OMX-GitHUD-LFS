@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -75,6 +76,48 @@ class BackendTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}):
                 with self.assertRaises(SystemExit):
                     traffic_board.saved_token()
+
+    def test_failed_log_capture_is_bounded_and_kills_runaway_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "gh"
+            script.write_text(
+                "#!/bin/sh\n"
+                "i=0\n"
+                "while [ \"$i\" -lt 200000 ]; do\n"
+                "  printf 'line %06d\\n' \"$i\"\n"
+                "  printf 'err %06d\\n' \"$i\" >&2\n"
+                "  i=$((i+1))\n"
+                "done\n"
+                "sleep 30\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o700)
+            proc = subprocess.Popen(
+                [str(script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            started = time.monotonic()
+            out, err, truncated = github_core._capture_failed_log(proc, 10, 8192)
+            elapsed = time.monotonic() - started
+            self.assertTrue(truncated)
+            self.assertLessEqual(len(out) + len(err), 8192)
+            self.assertIsNotNone(proc.returncode)
+            self.assertLess(elapsed, 5)
+
+            sleeper = Path(tmp) / "sleeper"
+            sleeper.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+            sleeper.chmod(0o700)
+            proc = subprocess.Popen(
+                [str(sleeper)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                github_core._capture_failed_log(proc, 0.2, 8192)
+            self.assertIsNotNone(proc.returncode)
 
     def test_traffic_history_upserts_without_double_counting(self):
         repos = [

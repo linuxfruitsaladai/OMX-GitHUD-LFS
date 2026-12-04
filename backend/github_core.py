@@ -1,9 +1,11 @@
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
+import time as time_module
 import unicodedata
 import urllib.error
 import urllib.request
@@ -17,6 +19,8 @@ LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 QUEUE_LIMIT = 20
 INBOX_LIMIT = 50
 MAX_RESPONSE = 1024 * 1024
+MAX_FAILED_LOG_BYTES = 512 * 1024
+LOG_READ_CHUNK = 64 * 1024
 
 WORK_QUERY = """
 query Work($assigned: String!, $filed: String!, $pulls: String!, $reviews: String!) {
@@ -826,6 +830,94 @@ def log_line(value):
     ).rstrip()
 
 
+def _terminate_process(proc):
+    """Stop a child and reap it without ever blocking the caller."""
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _capture_failed_log(proc, timeout, max_bytes):
+    """Read stdout + stderr concurrently inside one shared byte budget.
+
+    subprocess.run would buffer an unbounded workflow log in memory before its
+    20-second deadline. Both descriptors are non-blocking here and share a hard
+    budget; once it is reached the child is killed, so a runaway log can never
+    consume more than that budget. Only each stream's tail is retained because
+    the HUD displays the final failed-step lines.
+    """
+    tails = {"stdout": bytearray(), "stderr": bytearray()}
+    fds = {}
+    for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+        if stream is None:
+            continue
+        os.set_blocking(stream.fileno(), False)
+        fds[stream.fileno()] = name
+    deadline = time_module.monotonic() + timeout
+    total = 0
+    truncated = False
+    try:
+        while fds:
+            remaining = deadline - time_module.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            ready = select.select(list(fds), [], [], min(remaining, 0.25))[0]
+            for fd in ready:
+                name = fds.get(fd)
+                if name is None:
+                    continue
+                budget = max_bytes - total
+                if budget <= 0:
+                    truncated = True
+                    break
+                try:
+                    chunk = os.read(fd, min(LOG_READ_CHUNK, budget))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    fds.pop(fd, None)
+                    continue
+                total += len(chunk)
+                tail = tails[name]
+                tail.extend(chunk)
+                if len(tail) > max_bytes:
+                    del tail[: len(tail) - max_bytes]
+                if total >= max_bytes:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        if truncated:
+            _terminate_process(proc)
+        else:
+            try:
+                proc.wait(timeout=max(0.1, deadline - time_module.monotonic()))
+            except subprocess.TimeoutExpired:
+                _terminate_process(proc)
+                raise subprocess.TimeoutExpired(proc.args, timeout) from None
+    except subprocess.TimeoutExpired:
+        _terminate_process(proc)
+        raise
+    except OSError:
+        _terminate_process(proc)
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is None:
+                continue
+            try:
+                stream.close()
+            except OSError:
+                pass
+    return bytes(tails["stdout"]), bytes(tails["stderr"]), truncated
+
+
 def failed_logs(token, login, slug, number):
     repo_slug(slug)
     identifier = run_id(str(number))
@@ -846,7 +938,7 @@ def failed_logs(token, login, slug, number):
     error = ""
     if executable and Path(executable).exists():
         try:
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 [executable, "run", "view", str(identifier), "--repo", slug, "--log-failed"],
                 cwd=Path.home(),
                 env={
@@ -857,14 +949,18 @@ def failed_logs(token, login, slug, number):
                 },
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=20,
-                check=False,
+                bufsize=0,
             )
-            text = result.stdout.decode("utf-8", "replace")
-            lines = [line for line in (log_line(raw) for raw in text.splitlines()) if line][-MAX_LOG_LINES:]
-            available = result.returncode == 0 and bool(lines)
+            raw, err, truncated = _capture_failed_log(proc, 20, MAX_FAILED_LOG_BYTES)
+            if truncated and raw and not raw.endswith(b"\n"):
+                # The byte budget can cut mid-line; keep only complete tail lines.
+                raw = raw[: raw.rfind(b"\n") + 1]
+            lines = [line for line in (log_line(value) for value in raw.decode("utf-8", "replace").splitlines()) if line][-MAX_LOG_LINES:]
+            available = bool(lines) and (proc.returncode == 0 or truncated)
+            if truncated:
+                error = "log truncated"
             if not available:
-                error = label(result.stderr.decode("utf-8", "replace"), 200) or "no failed step output"
+                error = label(err.decode("utf-8", "replace"), 200) or error or "no failed step output"
         except (OSError, subprocess.SubprocessError) as exc:
             error = type(exc).__name__
     else:

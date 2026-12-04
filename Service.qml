@@ -892,7 +892,7 @@ Item {
     pendingTrafficToken = clean
     // The secret arrives on stdin, never in argv (/proc/<pid>/cmdline).
     tokenWriteProc.command = [
-      "sh", "-c", "mkdir -p \"$1\" && chmod 700 \"$1\" && rm -f \"$1/token\" && umask 077 && cat > \"$1/token\"",
+      "sh", "-c", "IFS= read -r token && umask 077 && mkdir -p \"$1\" && chmod 700 \"$1\" && rm -f \"$1/token\" && printf '%s\\n' \"$token\" > \"$1/token\" && unset token",
       "sh", trafficConfigDir
     ]
     tokenWriteProc.running = true

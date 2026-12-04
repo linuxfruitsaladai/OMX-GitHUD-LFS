@@ -90,7 +90,7 @@ Diagonal wave reveal across the 53-week contribution heatmap with breathing shim
 The optional Traffic token is a secret. It lives outside the repository at `~/.config/gh-traffic/token` (respecting `XDG_CONFIG_HOME`) and is only ever written by the plugin's own helper.
 
 - **Owner-only from the first byte**: the config directory is kept at `0700`, new token files are created with mode `0600`, and the helper calls `fchmod(0600)` through the already-open descriptor before it reads or writes the secret.
-- **No token in argv**: saving a token streams it over the helper process's stdin; the secret never appears in a process argument or `/proc/<pid>/cmdline`.
+- **No token in argv**: saving a token streams it over the helper process's stdin; the helper consumes exactly one validated line and exits, so the secret never appears in a process argument or `/proc/<pid>/cmdline`.
 - **Legacy files are migrated before use**: tokens left by older setups with `0644` (or looser) modes are tightened in place before any secret is read. Saved tokens are re-tightened before an existing file is truncated or rewritten, so there is no window where the token is group- or world-readable.
 - **Unsafe paths are rejected**: the helper opens with `O_NOFOLLOW` and verifies the descriptor is a regular file owned by the current user. Symlinks, FIFOs, sockets, foreign-owned files, and files it cannot secure are refused rather than read.
 - **Read-only fallbacks stay in memory**: `$GITHUB_TOKEN` and `gh auth token` are read-only fallback sources; the plugin never copies either into `~/.config/gh-traffic/token` unless you explicitly use `--save-token`.

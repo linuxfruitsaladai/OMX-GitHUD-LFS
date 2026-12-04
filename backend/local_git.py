@@ -306,11 +306,22 @@ def local_keys(path):
     ]
 
 
+def repo_filter_names(keys):
+    """Names of repository-local filter drivers that safe_env must disable."""
+    names = set()
+    for key in keys:
+        if key.startswith("filter.") and key.count(".") >= 2:
+            name = key[len("filter.") : key.rindex(".")]
+            if name:
+                names.add(name)
+    return names
+
+
 def safe_env(keys, trusted=False):
     if trusted:
         return dict(ENV)
     config = list(SAFE_CONFIG)
-    names = {k[len("filter.") : k.rindex(".")] for k in keys if k.startswith("filter.") and k.count(".") >= 2}
+    names = repo_filter_names(keys)
     for name in sorted(names):
         config += [("filter.%s.%s" % (name, part), "") for part in ("clean", "smudge", "process")]
         config.append(("filter.%s.required" % name, "false"))
@@ -500,6 +511,11 @@ def run_action(action, path, arg="", into=""):
         message = arg.strip()
         if not message:
             return False, "commit message is empty"
+        # safe_env disables repository-local filter drivers, so a repo that
+        # relies on its own LFS clean/smudge/process filter would stage raw
+        # files as ordinary blobs. Refuse before `git add` touches the index.
+        if repo_filter_names(keys):
+            return False, "refusing commit: repository-local filter drivers cannot run safely; configure them globally"
         ok, out = action_git(env, path, "add", "-A")
         if not ok:
             return ok, out

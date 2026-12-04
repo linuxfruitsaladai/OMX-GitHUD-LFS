@@ -200,6 +200,26 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(local_git.read_bounded_no_follow(str(link)), "")
             self.assertEqual(local_git.read_bounded_no_follow(str(target)), "filter=lfs\n")
 
+    def test_local_git_commit_refuses_repository_local_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "lfs-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            marker = Path(tmp) / "filter-ran"
+            subprocess.run(["git", "config", "filter.lfs.clean", "touch " + str(marker)], cwd=repo, check=True)
+            subprocess.run(["git", "config", "filter.lfs.required", "true"], cwd=repo, check=True)
+            (repo / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8")
+            (repo / "data.bin").write_text("payload", encoding="utf-8")
+
+            ok, message = local_git.run_action("commit", str(repo), "init")
+            self.assertFalse(ok)
+            self.assertIn("filter drivers", message)
+            self.assertFalse(marker.exists())
+            staged = subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=repo, text=True)
+            self.assertEqual(staged.strip(), "")
+
     def test_local_git_fetch_risk_covers_transport_commands(self):
         for key in ("core.sshcommand", "core.gitproxy", "core.askpass", "credential.helper",
                     "http.proxy", "http.https://github.com.proxy", "http.sslverify",
@@ -283,6 +303,9 @@ class BackendTests(unittest.TestCase):
         self.assertIsNotNone(other)
         self.assertNotEqual(auth[0], public[0])
         self.assertNotEqual(public[0], other[0])
+        # 'a-b'/'c' and 'a'/'b-c' must not share one cache entry.
+        self.assertNotEqual(traffic_board.thumb_paths("a-b", "c", "auth")[0],
+                            traffic_board.thumb_paths("a", "b-c", "auth")[0])
         self.assertIsNone(traffic_board.thumb_paths("..", "demo", "public"))
         self.assertIsNone(traffic_board.thumb_paths("alice", "demo", "other"))
 
@@ -296,8 +319,11 @@ class BackendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(traffic_board, "THUMB_DIR", Path(tmp)), \
                     mock.patch.object(traffic_board, "MAGICK", "magick"):
-                auth_webp = traffic_board.thumb_paths("alice", "demo", "auth")[0]
+                auth_webp, _, auth_path = traffic_board.thumb_paths("alice", "demo", "auth")
                 auth_webp.write_bytes(b"private thumb")
+                auth_path.write_text("preview.png", encoding="utf-8")
+                # A denied auth fetch must not return the stale auth cache.
+                self.assertIsNone(traffic_board.fetch_thumb(Gh(404), "alice", "demo", False, "auth"))
                 # A failed public fetch must not fall back to the auth cache.
                 with mock.patch.object(traffic_board, "discover_image", return_value=None):
                     self.assertIsNone(traffic_board.fetch_thumb(Gh(404), "alice", "demo", False, "public"))

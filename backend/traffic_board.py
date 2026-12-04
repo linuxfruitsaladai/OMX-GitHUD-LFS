@@ -23,6 +23,7 @@ import base64
 import collections
 import csv
 import getpass
+import hashlib
 import http.client
 import json
 import os
@@ -643,7 +644,10 @@ def thumb_paths(owner: str, repo: str, mode: str):
     for part in (owner, repo):
         if not SAFE_REPO_RE.match(part or "") or ".." in part:
             return None
-    key = "%s-%s-%s" % (owner.lower(), repo.lower(), mode)
+    # Hash an unambiguous identity: owner and repo names may contain "-", so
+    # joining them with a separator would let (a-b, c) and (a, b-c) collide.
+    ident = "%s\0%s" % (owner.lower(), repo.lower())
+    key = "%s-%s" % (mode, hashlib.sha256(ident.encode("utf-8")).hexdigest())
     return THUMB_DIR / f"{key}.webp", THUMB_DIR / f"{key}.etag", THUMB_DIR / f"{key}.path"
 
 
@@ -695,13 +699,16 @@ def fetch_thumb(gh: GitHub, owner: str, repo: str, refresh: bool, mode: str = "a
     if status in (200, 304):
         return uri
     # 2) preview.png missing & nothing cached → discover an alternative image, once
-    if not cached:
+    if not cached and status not in (401, 403, 404):
         disc = discover_image(gh, owner, repo)
         if disc and disc != path:
             uri, status = _thumb_from_path(gh, owner, repo, disc, None, webp, etagf, pathf)
             if status == 200:
                 return uri
-    # 3) transient error but a cached thumb exists
+    # 3) A cached thumb is only a transient-error fallback. If GitHub says the
+    # repository/image is missing or forbidden, honor that for this mode too.
+    if status in (401, 403, 404):
+        return None
     if webp.exists():
         return _datauri(webp)
     return None

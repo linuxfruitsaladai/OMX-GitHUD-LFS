@@ -631,6 +631,22 @@ def discover_image(gh: GitHub, owner: str, repo: str) -> str | None:
     return None
 
 
+def thumb_paths(owner: str, repo: str, mode: str):
+    """Cache files for one exact repo under one access mode.
+
+    The key includes the owner and whether the image was fetched with the
+    authenticated API or unauthenticated public API, so a public-only report
+    can never fall back to a private owner's cached image.
+    """
+    if mode not in ("auth", "public"):
+        return None
+    for part in (owner, repo):
+        if not SAFE_REPO_RE.match(part or "") or ".." in part:
+            return None
+    key = "%s-%s-%s" % (owner.lower(), repo.lower(), mode)
+    return THUMB_DIR / f"{key}.webp", THUMB_DIR / f"{key}.etag", THUMB_DIR / f"{key}.path"
+
+
 def _thumb_from_path(gh, owner, repo, path, etag, webp, etagf, pathf):
     """Fetch one image path, downscale+cache to webp. Returns (datauri|None, status)."""
     # A cached path is local data: never let it become an arbitrary API URL.
@@ -643,7 +659,7 @@ def _thumb_from_path(gh, owner, repo, path, etag, webp, etagf, pathf):
         kind = image_kind(data)
         if not kind:
             return None, status
-        src = THUMB_DIR / f"{repo}.src.{kind}"
+        src = THUMB_DIR / f"{webp.stem}.src.{kind}"
         src.write_bytes(data)
         try:
             subprocess.run([MAGICK, str(src), "-resize", "480x", "-quality", "78", str(webp)],
@@ -659,21 +675,22 @@ def _thumb_from_path(gh, owner, repo, path, etag, webp, etagf, pathf):
     return None, status
 
 
-def fetch_thumb(gh: GitHub, owner: str, repo: str, refresh: bool) -> str | None:
+def fetch_thumb(gh: GitHub, owner: str, repo: str, refresh: bool, mode: str = "auth") -> str | None:
     """Small base64 WebP of the repo's preview image, or None. Tries preview.png,
     else discovers a top-level / showcase-folder image (see discover_image). The
     found path + ETag are cached, so later runs send If-None-Match and reuse the
     downscaled thumb on 304 (no re-download). Keeps the report a single offline file."""
-    if not MAGICK or not SAFE_REPO_RE.match(repo or ""):
+    if not MAGICK:
+        return None
+    paths = thumb_paths(owner, repo, mode)
+    if paths is None:
         return None
     THUMB_DIR.mkdir(parents=True, exist_ok=True)
-    webp = THUMB_DIR / f"{repo}.webp"
-    etagf = THUMB_DIR / f"{repo}.etag"
-    pathf = THUMB_DIR / f"{repo}.path"
+    webp, etagf, pathf = paths
     cached = webp.exists() and not refresh
     # 1) the previously-found path (or preview.png by default), conditional on ETag
-    path = read_bounded_no_follow(pathf, 4096).strip() if cached else "preview.png"
-    etag = read_bounded_no_follow(etagf, 1024).strip() if cached else None
+    path = read_bytes_bounded(pathf, 4096).decode("utf-8", "replace").strip() if cached else "preview.png"
+    etag = read_bytes_bounded(etagf, 1024).decode("utf-8", "replace").strip() if cached else None
     uri, status = _thumb_from_path(gh, owner, repo, path, etag, webp, etagf, pathf)
     if status in (200, 304):
         return uri
@@ -747,7 +764,7 @@ def collect(gh: GitHub, owner: str, repos: list[dict], workers: int,
         thumb = None
         if want_thumbs:
             try:
-                thumb = fetch_thumb(gh, owner, name, refresh_thumbs)
+                thumb = fetch_thumb(gh, owner, name, refresh_thumbs, "auth")
             except Exception:
                 thumb = None  # a thumbnail problem must never drop the repo's traffic
         return {
@@ -791,7 +808,7 @@ def collect_light(gh: GitHub, owner: str, repos: list[dict],
         thumb = None
         if want_thumbs:
             try:
-                thumb = fetch_thumb(gh, owner, name, refresh_thumbs)
+                thumb = fetch_thumb(gh, owner, name, refresh_thumbs, "public")
             except Exception:
                 thumb = None
         return {

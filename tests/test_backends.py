@@ -274,6 +274,37 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(traffic_board.REL_PATH_RE.match("../../etc/passwd"))
         self.assertTrue(traffic_board.REL_PATH_RE.match("assets/preview.png"))
 
+    def test_traffic_board_thumb_cache_is_scoped_to_owner_and_mode(self):
+        auth = traffic_board.thumb_paths("alice", "demo", "auth")
+        public = traffic_board.thumb_paths("alice", "demo", "public")
+        other = traffic_board.thumb_paths("bob", "demo", "public")
+        self.assertIsNotNone(auth)
+        self.assertIsNotNone(public)
+        self.assertIsNotNone(other)
+        self.assertNotEqual(auth[0], public[0])
+        self.assertNotEqual(public[0], other[0])
+        self.assertIsNone(traffic_board.thumb_paths("..", "demo", "public"))
+        self.assertIsNone(traffic_board.thumb_paths("alice", "demo", "other"))
+
+        class Gh:
+            def __init__(self, status):
+                self.status = status
+
+            def get_raw(self, path, etag=None):
+                return self.status, (b"x" if self.status == 200 else None), None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(traffic_board, "THUMB_DIR", Path(tmp)), \
+                    mock.patch.object(traffic_board, "MAGICK", "magick"):
+                auth_webp = traffic_board.thumb_paths("alice", "demo", "auth")[0]
+                auth_webp.write_bytes(b"private thumb")
+                # A failed public fetch must not fall back to the auth cache.
+                with mock.patch.object(traffic_board, "discover_image", return_value=None):
+                    self.assertIsNone(traffic_board.fetch_thumb(Gh(404), "alice", "demo", False, "public"))
+                public_webp = traffic_board.thumb_paths("alice", "demo", "public")[0]
+                public_webp.write_bytes(b"public thumb")
+                self.assertTrue(traffic_board.fetch_thumb(Gh(304), "alice", "demo", False, "public").startswith("data:image/webp;base64,"))
+
     def test_traffic_board_csv_neutralizes_formulas(self):
         data = {"repos": [{"name": "=cmd|' /C calc'!A0", "private": False, "stars": 1,
                            "views": {"count": 1}, "clones": {"count": 0},

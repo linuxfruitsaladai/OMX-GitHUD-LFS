@@ -14,6 +14,7 @@ import functools
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,7 @@ PATH_RE = re.compile(r"^[A-Za-z0-9._~/-]+$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
 PATTERN_RE = re.compile(r"^[A-Za-z0-9._/*?\[\]-]{1,160}$")
 REL_PATH_RE = re.compile(r"^[A-Za-z0-9._~/-]+$")
+REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
 REMOTE_RE = re.compile(
     r"^(?:https://[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9._~/-]+"
     r"|ssh://[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?/[A-Za-z0-9._~/-]+"
@@ -39,10 +41,15 @@ SAFE_CONFIG = [
     ("log.showSignature", "false"),
 ]
 FETCH_RISK_RE = re.compile(
-    r"^(core\.gitproxy|core\.askpass|credential\..*|remote\..*\.(uploadpack|receivepack)"
-    r"|protocol\..*|url\..*)$",
-    re.S,
+    r"^(core\.(gitproxy|askpass|sshcommand|alternaterefscommand)|credential\..*"
+    r"|remote\..*\.(uploadpack|receivepack)|protocol\..*|url\..*"
+    r"|http\..*(proxy|sslverify|extraheader))$",
+    re.S | re.I,
 )
+# core.worktree can redirect git at an attacker-chosen directory; the other
+# keys make git read attribute/ignore files the user did not choose. A
+# repository that sets any of them is not inspected or acted on.
+REPO_LAYOUT_RISK_RE = re.compile(r"^core\.(worktree|gitdir|attributesfile|excludesfile)$", re.I)
 ENV = {
     **os.environ,
     "GIT_TERMINAL_PROMPT": "0",
@@ -51,14 +58,6 @@ ENV = {
     "SSH_ASKPASS": "",
     "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
 }
-ACTION_ENV = {
-    **os.environ,
-    "GIT_TERMINAL_PROMPT": "0",
-    "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
-    "GIT_EDITOR": "true",
-    "GIT_MERGE_AUTOEDIT": "no",
-}
-
 FORGES = {
     "github": "github",
     "gitlab": "gitlab",
@@ -101,11 +100,20 @@ def clip(value, limit=MAX_TEXT):
 
 
 def read_bounded_no_follow(path, limit=MAX_ATTR_BYTES):
+    """Read at most ``limit`` bytes from a repository-controlled regular file.
+
+    O_NONBLOCK keeps a FIFO or socket swapped in at the path from blocking the
+    open, then fstat rejects anything that is not a regular file before a byte
+    is read. O_NOFOLLOW rejects symlinks for the same reason.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, flags)
     except OSError:
         return ""
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
         data = os.read(fd, limit)
         return data.decode("utf-8", errors="ignore")
     except OSError:
@@ -326,6 +334,8 @@ def remotes(path, env, repo, prefer, hosts):
         refs[ref] = (sha, sym)
     out = []
     for n in names:
+        if not valid_remote_name(n):
+            continue
         url, forge = web_url(git(path, env, "remote", "get-url", n).strip(), hosts, ssh_hostname)
         tip = refs.get("refs/remotes/%s/%s" % (n, repo["branch"]))
         default = refs.get("refs/remotes/%s/HEAD" % n, ("", ""))[1]
@@ -363,10 +373,17 @@ def inspect(path, fetch, prefer="origin", hosts=None, trusted_list=None):
         if keys is None:
             repo["error"] = "unreadable config"
             return repo
-        env = safe_env(keys, trusted=trusted and lfs)
+        if any(REPO_LAYOUT_RISK_RE.match(k) for k in keys):
+            repo["error"] = "unsafe repo config"
+            return repo
+        # LFS trust only marks a repository as safe for LFS inspection. It
+        # must never re-enable hooks, fsmonitor, filters or transport commands.
+        env = safe_env(keys, trusted=False)
         if fetch:
-            if not trusted and any(FETCH_RISK_RE.match(k) for k in keys):
+            if any(FETCH_RISK_RE.match(k) for k in keys):
                 fetch_failed = "fetch skipped: repo config"
+            elif not safe_remote_urls(path, env):
+                fetch_failed = "fetch skipped: unsafe remote"
             elif (
                 subprocess.run(
                     ["git", "-C", path, "fetch", "--quiet", "--prune", "--no-recurse-submodules"],
@@ -434,8 +451,8 @@ def scan_main(argv):
     json.dump({"repos": repos, "fetched": fetch}, sys.stdout)
 
 
-def action_git(path, *args, timeout=90):
-    r = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=timeout, env=ACTION_ENV)
+def action_git(env, path, *args, timeout=90):
+    r = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=timeout, env=env)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
@@ -443,94 +460,131 @@ def valid_branch(name):
     return bool(BRANCH_RE.match(name)) and not name.startswith("-") and ".." not in name
 
 
+def valid_remote_name(name):
+    return bool(REMOTE_NAME_RE.match(name)) and not name.startswith("-") and ".." not in name
+
+
+def safe_remote_urls(path, env):
+    """Only https/ssh/scp-style remotes are fetchable or pushable.
+
+    A repository-controlled ``remote.*.url`` of ``file://``, ``ext::`` or a
+    local path can make git read or write outside the repository, so reject it
+    before any network action.
+    """
+    out = git(path, env, "config", "--get-regexp", r"^remote\..*\.(url|pushurl)$")
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not REMOTE_RE.match(parts[1].strip()):
+            return False
+    return True
+
+
 def run_action(action, path, arg="", into=""):
     if not os.path.isdir(os.path.join(path, ".git")) and not os.path.isfile(os.path.join(path, ".git")):
         return False, "not a git repository"
+    keys = local_keys(path)
+    if keys is None:
+        return False, "unreadable config"
+    if any(REPO_LAYOUT_RISK_RE.match(k) for k in keys):
+        return False, "refusing action: repository config redirects git outside the repository"
+    # Hooks, fsmonitor and local filter drivers are repository-controlled code
+    # paths. Disable them before every action, trusted or not.
+    env = safe_env(keys, trusted=False)
+    if action in ("push", "pull", "pull-ff", "fetch") and any(FETCH_RISK_RE.match(k) for k in keys):
+        return False, "refusing network action: repository config sets unsafe transport or credential options"
+    if action in ("push", "pull", "pull-ff", "fetch") and not safe_remote_urls(path, env):
+        return False, "refusing network action: unsafe remote URL"
+    env["GIT_EDITOR"] = "true"
+    env["GIT_MERGE_AUTOEDIT"] = "no"
     if action == "commit":
         message = arg.strip()
         if not message:
             return False, "commit message is empty"
-        ok, out = action_git(path, "add", "-A")
+        ok, out = action_git(env, path, "add", "-A")
         if not ok:
             return ok, out
-        return action_git(path, "commit", "-m", message)
+        return action_git(env, path, "commit", "-m", message)
     if action == "push":
-        ok, _ = action_git(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+        ok, _ = action_git(env, path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
         if ok:
-            return action_git(path, "push")
-        ok, branch = action_git(path, "symbolic-ref", "--short", "HEAD")
+            return action_git(env, path, "push")
+        ok, branch = action_git(env, path, "symbolic-ref", "--short", "HEAD")
         if not ok:
             return False, "detached HEAD: check out a branch first"
-        ok, remotes_out = action_git(path, "remote")
-        remote = "origin" if "origin" in remotes_out.split() else (remotes_out.split() or [""])[0]
+        branch = branch.strip()
+        if not valid_branch(branch):
+            return False, "invalid branch name"
+        ok, remotes_out = action_git(env, path, "remote")
+        names = [n for n in remotes_out.split() if valid_remote_name(n)]
+        remote = "origin" if "origin" in names else (names[0] if names else "")
         if not remote:
             return False, "no remote to push to"
-        return action_git(path, "push", "-u", remote, branch)
+        return action_git(env, path, "push", "-u", remote, branch)
     if action == "pull":
-        return action_git(path, "pull", "--no-edit")
+        return action_git(env, path, "pull", "--no-edit")
     if action == "pull-ff":
-        return action_git(path, "pull", "--ff-only")
+        return action_git(env, path, "pull", "--ff-only")
     if action == "fetch":
-        return action_git(path, "fetch", "--prune", "--no-recurse-submodules")
+        return action_git(env, path, "fetch", "--prune", "--no-recurse-submodules")
     if action == "merge":
         if not valid_branch(arg) or not valid_branch(into):
             return False, "invalid branch name"
-        ok, current = action_git(path, "symbolic-ref", "--short", "HEAD")
+        ok, current = action_git(env, path, "symbolic-ref", "--short", "HEAD")
         if not ok or current != into:
             return False, "the checked-out branch is now %s, not %s. Refresh and try again." % (
                 current if ok else "detached HEAD",
                 into,
             )
-        return action_git(path, "merge", "--no-edit", arg)
+        return action_git(env, path, "merge", "--no-edit", arg)
     if action == "remote":
         url = arg.strip()
         if not REMOTE_RE.match(url) or ".." in url:
             return False, "use an https://… or git@host:owner/repo.git address"
-        ok, names = action_git(path, "remote")
+        ok, names = action_git(env, path, "remote")
         if not ok or names.split():
             return False, "this repo already has a remote"
-        return action_git(path, "remote", "add", "origin", url)
+        return action_git(env, path, "remote", "add", "origin", url)
     if action == "abort":
-        return action_git(path, "merge", "--abort")
+        return action_git(env, path, "merge", "--abort")
     if action == "switch":
         if not valid_branch(arg) or arg.startswith("-"):
             return False, "invalid branch name"
-        return action_git(path, "switch", arg)
+        return action_git(env, path, "switch", arg)
     if action == "create-branch":
         if not valid_branch(arg) or arg.startswith("-"):
             return False, "invalid branch name"
-        return action_git(path, "switch", "-c", arg)
+        return action_git(env, path, "switch", "-c", arg)
     if action == "stash":
         args = ["stash", "push", "-u"]
         if arg.strip():
             args += ["-m", arg.strip()[:160]]
-        return action_git(path, *args)
+        return action_git(env, path, *args)
     if action == "stash-pop":
-        return action_git(path, "stash", "pop")
+        return action_git(env, path, "stash", "pop")
     if action == "stash-list":
-        return action_git(path, "stash", "list")
+        return action_git(env, path, "stash", "list")
     if action == "conflicts":
-        ok, out = action_git(path, "diff", "--name-only", "--diff-filter=U")
+        ok, out = action_git(env, path, "diff", "--name-only", "--diff-filter=U")
         return ok and bool(out.strip()), out or "No conflicted files"
     if action == "resolve":
         if not REL_PATH_RE.match(arg) or ".." in arg or arg.startswith("-"):
             return False, "invalid file path"
         if into not in ("ours", "theirs"):
             return False, "choose ours or theirs"
-        ok, out = action_git(path, "checkout", "--" + into, "--", arg)
+        ok, out = action_git(env, path, "checkout", "--" + into, "--", arg)
         if not ok:
             return ok, out
-        return action_git(path, "add", "--", arg)
+        return action_git(env, path, "add", "--", arg)
     if action == "lfs-track":
         if not PATTERN_RE.match(arg) or arg.startswith("-"):
             return False, "invalid LFS pattern (e.g. *.psd)"
-        return action_git(path, "lfs", "track", arg)
+        return action_git(env, path, "lfs", "track", arg)
     if action == "lfs-migrate":
         if not PATTERN_RE.match(arg) or arg.startswith("-"):
             return False, "invalid LFS pattern (e.g. *.psd)"
         if into != "confirm":
             return False, "LFS migrate rewrites history — confirm it explicitly"
-        return action_git(path, "lfs", "migrate", "import", "--include=" + arg, timeout=300)
+        return action_git(env, path, "lfs", "migrate", "import", "--include=" + arg, timeout=300)
     return False, "unknown action"
 
 

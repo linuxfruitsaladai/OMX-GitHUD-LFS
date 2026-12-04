@@ -45,6 +45,9 @@ API = "https://api.github.com"
 REQUESTS_PER_MINUTE = 800
 RETRIES = 2
 LONGEST_PAUSE = 120
+MAX_RESPONSE = 1024 * 1024          # hard cap on any API or raw-content body
+MAX_AVATAR = 512 * 1024             # avatars are tiny; never embed a large payload
+MAX_HISTORY = 64 * 1024             # an account's traffic history is a few KB
 DATA_DIR = Path.home() / "gh-traffic"               # report + cache live in one tidy home folder (not the cloned repo)
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gh-traffic"
 CACHE_DIR = DATA_DIR / "cache"
@@ -137,13 +140,32 @@ def _read_saved_token() -> str:
             os.close(fd)
 
 
+def _secure_config_dir() -> None:
+    """Create/open the token directory without following a symlink, then 0700 it."""
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        sys.exit(f"Could not create {CONFIG_DIR}: {e}")
+    flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(CONFIG_DIR, flags)
+    except OSError as e:
+        sys.exit(f"Refusing to use {CONFIG_DIR}: {e}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            sys.exit(f"Refusing to use {CONFIG_DIR}: not a directory owned by the current user.")
+        os.fchmod(fd, 0o700)
+    except OSError as e:
+        sys.exit(f"Refusing to use {CONFIG_DIR}: {e}")
+    finally:
+        os.close(fd)
+
+
 def _save_token(token: str) -> None:
     """Store the token with owner-only permissions from the first written byte."""
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(CONFIG_DIR, 0o700)
-    except OSError:
-        pass
+    _secure_config_dir()
     # No O_TRUNC here: validate and chmod the existing file before changing any
     # of its contents, so a non-regular/unowned file is rejected first.
     flags = (os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
@@ -284,6 +306,13 @@ def limit_kind(status: int, headers, body: bytes) -> str | None:
     return None
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never let a redirected request carry the token to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def retry_after(headers) -> float | None:
     after = headers.get("Retry-After") or ""
     return float(after) if after.isdigit() else None
@@ -325,13 +354,29 @@ class GitHub:
             if stopped is not None:
                 return stopped
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    return resp.status, resp.headers, resp.read()
+                with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
+                    body = resp.read(MAX_RESPONSE + 1)
+                    if len(body) > MAX_RESPONSE:
+                        return 413, resp.headers, b'{"message":"response too large"}'
+                    return resp.status, resp.headers, body
             except urllib.error.HTTPError as e:
+                if req.get_method() == "PATCH" and e.code == 304:
+                    try:
+                        e.close()
+                    except OSError:
+                        pass
+                    return None
                 try:
-                    body = e.read()
+                    body = e.read(MAX_RESPONSE + 1)
+                    if len(body) > MAX_RESPONSE:
+                        body = b'{"message":"response too large"}'
                 except (OSError, http.client.HTTPException):
                     body = b""
+                finally:
+                    try:
+                        e.close()
+                    except OSError:
+                        pass
                 response = (e.code, e.headers, body)
                 kind = limit_kind(e.code, e.headers, body)
                 if kind == "primary" or (kind == "secondary" and not self._pacer.limited(retry_after(e.headers))):
@@ -503,8 +548,12 @@ def day(ts: str) -> str:
     return ts.split("T", 1)[0]
 
 
+MAX_THUMB_BYTES = 2 * 1024 * 1024
+
+
 def _datauri(p: Path) -> str:
-    return "data:image/webp;base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+    data = read_bytes_bounded(p, MAX_THUMB_BYTES)
+    return "data:image/webp;base64," + base64.b64encode(data).decode("ascii") if data else ""
 
 
 def fetch_avatar(url: str) -> str | None:
@@ -520,14 +569,31 @@ def fetch_avatar(url: str) -> str | None:
     try:
         req = urllib.request.Request(small, headers={"User-Agent": "gh-traffic"})
         with urllib.request.urlopen(req, timeout=15) as r:
-            ct = r.headers.get("Content-Type", "image/png")
-            data = r.read()
+            ct = (r.headers.get("Content-Type") or "image/png").split(";", 1)[0].strip().lower()
+            data = r.read(MAX_AVATAR + 1)
+        if ct not in ("image/png", "image/jpeg", "image/webp", "image/gif") or len(data) > MAX_AVATAR:
+            return None
         return f"data:{ct};base64," + base64.b64encode(data).decode("ascii")
     except Exception:
         return None
 
 
 IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+REL_PATH_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9._~/-]{1,240}$")
+
+
+def image_kind(data: bytes) -> str:
+    """Recognize the supported image formats by signature before Magick sees them."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return ""
 SHOWCASE_DIRS = ("showcase", "showcases", "screenshots", "screenshot", "assets", "images", "img", "media", "docs")
 NAME_PREF = ("preview", "screenshot", "banner", "showcase", "demo", "cover", "hero", "thumbnail")
 
@@ -567,11 +633,17 @@ def discover_image(gh: GitHub, owner: str, repo: str) -> str | None:
 
 def _thumb_from_path(gh, owner, repo, path, etag, webp, etagf, pathf):
     """Fetch one image path, downscale+cache to webp. Returns (datauri|None, status)."""
+    # A cached path is local data: never let it become an arbitrary API URL.
+    if not isinstance(path, str) or not REL_PATH_RE.match(path) or ".." in path or path.startswith("-"):
+        return None, 0
     status, data, new_etag = gh.get_raw(f"/repos/{owner}/{repo}/contents/{path}", etag)
     if status == 304 and webp.exists():
         return _datauri(webp), 304
     if status == 200 and data:
-        src = THUMB_DIR / f"{repo}.src{Path(path).suffix.lower()}"
+        kind = image_kind(data)
+        if not kind:
+            return None, status
+        src = THUMB_DIR / f"{repo}.src.{kind}"
         src.write_bytes(data)
         try:
             subprocess.run([MAGICK, str(src), "-resize", "480x", "-quality", "78", str(webp)],
@@ -592,7 +664,7 @@ def fetch_thumb(gh: GitHub, owner: str, repo: str, refresh: bool) -> str | None:
     else discovers a top-level / showcase-folder image (see discover_image). The
     found path + ETag are cached, so later runs send If-None-Match and reuse the
     downscaled thumb on 304 (no re-download). Keeps the report a single offline file."""
-    if not MAGICK:
+    if not MAGICK or not SAFE_REPO_RE.match(repo or ""):
         return None
     THUMB_DIR.mkdir(parents=True, exist_ok=True)
     webp = THUMB_DIR / f"{repo}.webp"
@@ -600,8 +672,8 @@ def fetch_thumb(gh: GitHub, owner: str, repo: str, refresh: bool) -> str | None:
     pathf = THUMB_DIR / f"{repo}.path"
     cached = webp.exists() and not refresh
     # 1) the previously-found path (or preview.png by default), conditional on ETag
-    path = pathf.read_text(encoding="utf-8").strip() if (cached and pathf.exists()) else "preview.png"
-    etag = etagf.read_text(encoding="utf-8").strip() if (cached and etagf.exists()) else None
+    path = read_bounded_no_follow(pathf, 4096).strip() if cached else "preview.png"
+    etag = read_bounded_no_follow(etagf, 1024).strip() if cached else None
     uri, status = _thumb_from_path(gh, owner, repo, path, etag, webp, etagf, pathf)
     if status in (200, 304):
         return uri
@@ -747,13 +819,28 @@ def collect_light(gh: GitHub, owner: str, repos: list[dict],
     return out
 
 
+def write_private(path: Path, text: str) -> None:
+    """Write a report/export owner-only from the first byte (it can name private repos)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 # ───────────────────────────── html report ────────────────────────────────
 def render(data: dict, out: Path) -> None:
     # Escape '<' so a crafted repo/referrer/path string can never break out of
     # the <script> block (e.g. "</script>"). < stays valid JSON-in-JS.
     blob = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
     html = HTML_TEMPLATE.replace("/*__DATA__*/null", blob)
-    out.write_text(html, encoding="utf-8")
+    write_private(out, html)
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -1387,14 +1474,62 @@ def api_failure(status: int, data: object) -> dict:
     return json_error("api-error", f"HTTP {status}: {message}")
 
 
-HISTORY_FILE = DATA_DIR / "history.json"
 HISTORY_KEEP = 120
 
 
-def load_history() -> list[dict]:
+MAX_SNAPSHOT = 8 * 1024 * 1024
+MAX_REPOS_LINE = 1024 * 1024
+
+
+def read_bytes_bounded(path: Path, limit: int) -> bytes:
+    """Read at most ``limit`` bytes from a regular file, rejecting links/FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        raw = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+        fd = os.open(path, flags)
+    except OSError:
+        return b""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return b""
+        data = os.read(fd, limit + 1)
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
+    return data if len(data) <= limit else b""
+
+
+def read_bounded_no_follow(path: Path, limit: int) -> bytes:
+    """Read a regular file without following symlinks or blocking on a FIFO."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        if st.st_size > limit:
+            raise ValueError(f"{path} is too large")
+        data = os.read(fd, limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise ValueError(f"{path} is too large")
+    return data
+
+
+def history_file(login: str, scope: str) -> Path:
+    """Per-account history, kept separate so an account switch cannot merge or
+    expose another login's private-repo traffic. ``scope`` is ``public`` or
+    ``all``; only the public series may appear in a public-only report."""
+    owner = re.sub(r"[^a-z0-9_.-]", "-", str(login or "unknown").lower())[:100] or "unknown"
+    return DATA_DIR / ("history-%s-%s.json" % (owner, "public" if scope == "public" else "all"))
+
+
+def load_history(login: str, scope: str) -> list[dict]:
+    target = history_file(login, scope)
+    try:
+        raw = json.loads(read_bounded_no_follow(target, MAX_HISTORY).decode("utf-8"))
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
         return []
     rows = []
     for value in raw if isinstance(raw, list) else []:
@@ -1403,11 +1538,12 @@ def load_history() -> list[dict]:
         day = str(value.get("date", ""))
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             continue
-        rows.append({
-            "date": day,
-            "views": max(0, int(value.get("views") or 0)),
-            "clones": max(0, int(value.get("clones") or 0)),
-        })
+        try:
+            views = max(0, int(value.get("views") or 0))
+            clones = max(0, int(value.get("clones") or 0))
+        except (TypeError, ValueError):
+            continue
+        rows.append({"date": day, "views": views, "clones": clones})
     rows.sort(key=lambda row: row["date"])
     return rows[-HISTORY_KEEP:]
 
@@ -1441,14 +1577,38 @@ def merge_history(history: list[dict], repos: list[dict]) -> list[dict]:
     return rows[-HISTORY_KEEP:]
 
 
-def write_history(rows: list[dict]) -> None:
+def secure_data_dir() -> None:
+    """Keep the whole traffic folder owner-only; its files carry private repo names."""
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        target = HISTORY_FILE
+        flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(DATA_DIR, flags)
+        try:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def write_history(login: str, scope: str, rows: list[dict]) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        target = history_file(login, scope)
         temp = target.with_suffix(".tmp")
-        temp.write_text(json.dumps(rows[-HISTORY_KEEP:], separators=(",", ":")), encoding="utf-8")
-        os.chmod(temp, 0o600)
-        temp.replace(target)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(temp, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                json.dump(rows[-HISTORY_KEEP:], handle, separators=(",", ":"))
+            temp.replace(target)
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except OSError:
         pass
 
@@ -1482,16 +1642,22 @@ def traffic_json(args: argparse.Namespace) -> dict:
             "available": available,
         }
     collected, skipped = collect_traffic(gh, me["login"], repos, args.workers)
-    history = load_history()
+    login = me["login"]
+    history = load_history(login, "all")
+    history_public = load_history(login, "public")
     if not args.repos:
+        public = [r for r in collected if r.get("private") is not True]
+        history_public = merge_history(history_public, public)
+        write_history(login, "public", history_public)
         history = merge_history(history, collected)
-        write_history(history)
+        write_history(login, "all", history)
     return {
         "ok": True,
-        "user": me["login"],
+        "user": login,
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_days": 14,
         "history": history[-90:],
+        "historyPublic": history_public[-90:],
         "budget": gh.budget,
         "repos": collected,
         "skipped": skipped,
@@ -1542,20 +1708,47 @@ def clean_series(value: object) -> dict:
     }
 
 
+def clean_history(value: object) -> list[dict]:
+    out = []
+    src = value if isinstance(value, list) else []
+    for row in src[-HISTORY_KEEP:]:
+        if not isinstance(row, dict):
+            continue
+        day = str(row.get("date", ""))
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        try:
+            out.append({
+                "date": day,
+                "views": max(0, int(row.get("views") or 0)),
+                "clones": max(0, int(row.get("clones") or 0)),
+            })
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda row: row["date"])
+    return out
+
+
 def panel_report(path: Path, include_private: bool = False) -> dict:
-    import re
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(read_bounded_no_follow(path, MAX_SNAPSHOT).decode("utf-8"))
     if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(payload.get("repos"), list):
         raise ValueError("not a successful --json snapshot")
     generated = datetime.strptime(str(payload["generated"]), "%Y-%m-%dT%H:%M:%SZ")
     light = payload.get("light") is True
+    user = str(payload.get("user") or "")
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", user):
+        user = ""
+    # Public-only reports must never carry history that was computed from
+    # private repositories. Snapshots from older versions have no
+    # ``historyPublic`` key, so they deliberately render without history.
+    history = payload.get("history") if include_private else payload.get("historyPublic")
     repos = [r for r in payload["repos"] if isinstance(r, dict) and r.get("name")]
     data = {
-        "user": str(payload["user"]),
+        "user": user,
         "light": light,
         "generated": generated.strftime("%Y-%m-%d %H:%M UTC"),
         "window_days": int(payload.get("window_days") or 14),
-        "history": payload.get("history") if isinstance(payload.get("history"), list) else [],
+        "history": clean_history(history),
         "budget": payload.get("budget") if isinstance(payload.get("budget"), dict) else {},
     }
     if light:
@@ -1590,31 +1783,45 @@ def panel_report(path: Path, include_private: bool = False) -> dict:
     return data
 
 
+def csv_cell(value: object) -> str:
+    """Neutralize spreadsheet formulas while keeping the cell readable."""
+    text = str(value if value is not None else "").replace("\r", " ").replace("\n", " ")
+    return "'" + text if text.lstrip()[:1] in ("=", "+", "-", "@") else text
+
+
 def export_data(data: dict, out: Path, fmt: str) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "json":
-        out.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        write_private(out, json.dumps(data, indent=2))
         return
     fields = ["repo", "private", "stars", "views", "clones", "referrers", "paths"]
-    with out.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader()
-        for repo in data.get("repos", []):
-            writer.writerow({
-                "repo": repo.get("name", ""),
-                "private": "yes" if repo.get("private") else "no",
-                "stars": repo.get("stars", 0),
-                "views": (repo.get("views") or {}).get("count", 0),
-                "clones": (repo.get("clones") or {}).get("count", 0),
-                "referrers": "; ".join(
-                    f"{row.get('referrer', '')} ({row.get('count', 0)})"
-                    for row in repo.get("referrers", [])[:8]
-                ),
-                "paths": "; ".join(
-                    f"{row.get('path', '')} ({row.get('count', 0)})"
-                    for row in repo.get("paths", [])[:8]
-                ),
-            })
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(out, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            fd = -1
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            for repo in data.get("repos", []):
+                writer.writerow({
+                    "repo": csv_cell(repo.get("name", "")),
+                    "private": "yes" if repo.get("private") else "no",
+                    "stars": repo.get("stars", 0),
+                    "views": (repo.get("views") or {}).get("count", 0),
+                    "clones": (repo.get("clones") or {}).get("count", 0),
+                    "referrers": "; ".join(
+                        csv_cell(f"{row.get('referrer', '')} ({row.get('count', 0)})")
+                        for row in repo.get("referrers", [])[:8]
+                    ),
+                    "paths": "; ".join(
+                        csv_cell(f"{row.get('path', '')} ({row.get('count', 0)})")
+                        for row in repo.get("paths", [])[:8]
+                    ),
+                })
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def run_json(args: argparse.Namespace) -> None:
@@ -1644,6 +1851,8 @@ def main() -> None:
     ap.add_argument("--no-open", action="store_true", help="don't open the report in a browser")
     ap.add_argument("--save-token", action="store_true", help="save the entered token to the XDG config dir (0600)")
     ap.add_argument("--repos", default="", help="comma-separated subset of repo names")
+    ap.add_argument("--repos-stdin", action="store_true",
+                    help="read the subset from one stdin line (keeps private names out of argv); '*' = all")
     ap.add_argument("--workers", type=int, default=8, help="parallel fetch workers (default: 8)")
     ap.add_argument("--no-thumbs", action="store_true", help="skip repo preview images (faster; all placeholders)")
     ap.add_argument("--refresh-thumbs", action="store_true", help="re-fetch preview images, ignoring the ETag cache")
@@ -1663,6 +1872,13 @@ def main() -> None:
     ap.add_argument("--confirm-above", type=int, default=0, metavar="N",
                     help="with --json: stop before loading traffic when it would take N or more API requests")
     args = ap.parse_args()
+    secure_data_dir()
+
+    if args.repos_stdin and args.json:
+        line = sys.stdin.readline(MAX_REPOS_LINE).rstrip("\r\n")
+        # '*' means every repo; an empty line means an empty selection, not
+        # "all" — the old --repos "" spelling meant all, so use a sentinel.
+        args.repos = "" if line == "*" else (line if line else "\0")
 
     if args.json:
         run_json(args)

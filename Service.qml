@@ -841,6 +841,7 @@ Item {
   property string trafficConfirmation: ""
   property bool hasTrafficToken: false
   property string pendingTrafficToken: ""
+  property string pendingTrafficRepos: ""
   property string trafficExportPath: ""
   property string trafficReportPath: ""
   property string trafficExportKind: "html"
@@ -856,6 +857,13 @@ Item {
     Model.staleAfter(trafficMode === "light" ? lightLoadedAt : trafficLoadedAt, clockNow, trafficTtlMs)
   readonly property bool trafficSpike: trafficView !== null && trafficView.spike === true && trafficError === ""
 
+  // GitHub logins are [A-Za-z0-9-], max 39 chars. Never let a setting or an
+  // API field turn into a path component or an arbitrary JSON read.
+  function safeGitHubLogin(value) {
+    var s = String(value || "").toLowerCase()
+    return /^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(s) ? s : ""
+  }
+
   function setTrafficWindow(days) {
     var next = Model.normalizeWindow(days)
     if (next === trafficWindow) return
@@ -869,16 +877,20 @@ Item {
   function refreshTraffic(force) {
     if (trafficFetcher.running) return
     if (trafficMode === "light") {
-      if (!lightUser) return
+      var lu = safeGitHubLogin(lightUser)
+      if (!lu) return
       trafficFetcher.command = [
         "sh", "-c", "mkdir -p \"$1\" && exec python3 -I \"$2\" --json --public \"$3\"",
-        "sh", trafficDataDir + "/light", trafficScript, lightUser
+        "sh", trafficDataDir + "/light", trafficScript, lu
       ]
     } else {
-      var sel = setting("trafficRepoMode", "all") === "selected" ? (setting("trafficSelectedRepos", []) || []).join(",") : ""
+      var selected = setting("trafficRepoMode", "all") === "selected"
+      pendingTrafficRepos = selected ? (setting("trafficSelectedRepos", []) || []).join(",") : "*"
+      // Repo names go over stdin, never argv, so a private repo name cannot
+      // show up in /proc/<pid>/cmdline. '*' means every repo.
       trafficFetcher.command = [
-        "sh", "-c", "mkdir -p \"$1\" && exec python3 -I \"$2\" --json --confirm-above \"$3\" --repos \"$4\"",
-        "sh", trafficDataDir, trafficScript, force === true ? "0" : String(Model.WARN_TRAFFIC_REQUESTS), sel
+        "sh", "-c", "mkdir -p \"$1\" && exec python3 -I \"$2\" --json --confirm-above \"$3\" --repos-stdin",
+        "sh", trafficDataDir, trafficScript, force === true ? "0" : String(Model.WARN_TRAFFIC_REQUESTS)
       ]
     }
     trafficBusy = true
@@ -907,10 +919,12 @@ Item {
 
   function exportTrafficReport() {
     if (!trafficView || trafficExporter.running) return
+    var lu = safeGitHubLogin(lightUser)
+    if (trafficMode === "light" && !lu) return
     var ts = Qt.formatDateTime(new Date(), "yyyyMMdd-HHmmss")
     var outPath = trafficExportDir + "/gh-" + (trafficMode === "light" ? "public-" : "traffic-") + ts + ".html"
     var srcPath = trafficMode === "light"
-      ? (trafficDataDir + "/light/" + lightUser.toLowerCase() + ".json")
+      ? (trafficDataDir + "/light/" + lu + ".json")
       : (trafficDataDir + "/panel.json")
     trafficExportKind = "html"
     trafficReportPath = outPath
@@ -923,11 +937,13 @@ Item {
 
   function exportTrafficData(fmt) {
     if (!trafficView || trafficExporter.running) return
+    var lu = safeGitHubLogin(lightUser)
+    if (trafficMode === "light" && !lu) return
     var kind = fmt === "csv" ? "csv" : "json"
     var ts = Qt.formatDateTime(new Date(), "yyyyMMdd-HHmmss")
     var outPath = trafficExportDir + "/gh-traffic-" + ts + "." + kind
     var srcPath = trafficMode === "light"
-      ? (trafficDataDir + "/light/" + lightUser.toLowerCase() + ".json")
+      ? (trafficDataDir + "/light/" + lu + ".json")
       : (trafficDataDir + "/panel.json")
     trafficExportKind = kind
     trafficReportPath = outPath
@@ -962,9 +978,16 @@ Item {
 
   Process {
     id: trafficFetcher
+    stdinEnabled: true
     stdout: StdioCollector { id: tfOut }
+    onRunningChanged: {
+      if (!running || service.trafficMode === "light") return
+      var repos = service.pendingTrafficRepos
+      trafficFetcher.write(repos + "\n")
+    }
     onExited: {
       service.trafficBusy = false
+      service.pendingTrafficRepos = ""
       var payload = null
       try { payload = JSON.parse(String(tfOut.text || "")) } catch (e) { payload = null }
       if (payload && payload.ok === true && Array.isArray(payload.repos)) {
@@ -974,8 +997,11 @@ Item {
         if (payload.light === true) {
           service.lightSnapshot = payload
           service.lightLoadedAt = Date.now()
-          lightCacheFile.path = service.trafficDataDir + "/light/" + String(payload.user || "").toLowerCase() + ".json"
-          lightCacheFile.setText(JSON.stringify(payload))
+          var lu = service.safeGitHubLogin(payload.user)
+          if (lu) {
+            lightCacheFile.path = service.trafficDataDir + "/light/" + lu + ".json"
+            lightCacheFile.setText(JSON.stringify(payload))
+          }
         } else {
           service.trafficSnapshot = payload
           service.trafficLoadedAt = Date.now()
@@ -1040,7 +1066,8 @@ Item {
 
   FileView {
     id: lightCacheFile
-    path: service.lightUser ? (service.trafficDataDir + "/light/" + service.lightUser.toLowerCase() + ".json") : ""
+    path: service.safeGitHubLogin(service.lightUser)
+      ? (service.trafficDataDir + "/light/" + service.safeGitHubLogin(service.lightUser) + ".json") : ""
     printErrors: false
     onLoaded: {
       try {

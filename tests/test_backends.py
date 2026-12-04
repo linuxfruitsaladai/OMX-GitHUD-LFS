@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import os
 import subprocess
@@ -44,6 +46,30 @@ class BackendTests(unittest.TestCase):
             trusted_info = local_git.inspect(str(repo), fetch=False, trusted_list=trusted_entry)
             self.assertTrue(trusted_info["trusted"])
 
+    def test_local_git_rejects_hostile_fetch_targets(self):
+        self.assertFalse(local_git.valid_branch("--upload-pack=evil"))
+        self.assertFalse(local_git.valid_branch("-x"))
+        self.assertFalse(local_git.valid_remote_name("--upload-pack=evil"))
+        self.assertFalse(local_git.valid_remote_name("-x"))
+        self.assertTrue(local_git.valid_branch("feature/x"))
+        self.assertTrue(local_git.valid_remote_name("upstream"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            (repo / "f").write_text("x", encoding="utf-8")
+            subprocess.run(["git", "add", "f"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            (repo / ".git" / "refs" / "heads" / "--upload-pack=evil").write_text(head + "\n", encoding="utf-8")
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/--upload-pack=evil\n", encoding="utf-8")
+            ok, message = local_git.run_action("push", str(repo))
+            self.assertFalse(ok)
+            self.assertIn("invalid branch name", message)
+
     def test_local_git_remote_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "local"
@@ -52,6 +78,20 @@ class BackendTests(unittest.TestCase):
             ok, msg = local_git.run_action("remote", str(repo), "ext::sh -c id")
             self.assertFalse(ok)
             self.assertIn("https://", msg)
+
+    def test_local_git_safe_remote_urls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            env = local_git.safe_env(local_git.local_keys(str(repo)), trusted=False)
+            subprocess.run(["git", "config", "remote.origin.url", "https://github.com/o/r.git"], cwd=repo, check=True)
+            self.assertTrue(local_git.safe_remote_urls(str(repo), env))
+            subprocess.run(["git", "config", "remote.origin.pushurl", "ssh://git@github.com/o/r.git"], cwd=repo, check=True)
+            self.assertTrue(local_git.safe_remote_urls(str(repo), env))
+            for bad in ("file:///tmp/x", "ext::sh -c id", "/tmp/x", "git://github.com/o/r"):
+                subprocess.run(["git", "config", "remote.origin.url", bad], cwd=repo, check=True)
+                self.assertFalse(local_git.safe_remote_urls(str(repo), env), bad)
 
     def test_traffic_board_clean_token(self):
         self.assertEqual(traffic_board.clean_token("\x1b[200~ghp_abc123\x1b[201~"), "ghp_abc123")
@@ -134,6 +174,176 @@ class BackendTests(unittest.TestCase):
             [{"date": "2026-01-01", "views": 9, "clones": 4}], repos
         )
         self.assertEqual(kept, [{"date": "2026-01-01", "views": 9, "clones": 4}])
+
+    def test_local_git_attribute_reader_rejects_special_files(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / ".gitattributes"
+            os.mkfifo(fifo)
+            # Run in a child so a regression to a blocking open fails the test
+            # instead of hanging the whole suite.
+            proc = subprocess.run(
+                [sys.executable, "-c", "import sys, local_git; print(local_git.read_bounded_no_follow(sys.argv[1]))", str(fifo)],
+                cwd=ROOT / "backend",
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "")
+
+            target = Path(tmp) / "target"
+            target.write_text("filter=lfs\n", encoding="utf-8")
+            link = Path(tmp) / "linked-attributes"
+            link.symlink_to(target)
+            self.assertEqual(local_git.read_bounded_no_follow(str(link)), "")
+            self.assertEqual(local_git.read_bounded_no_follow(str(target)), "filter=lfs\n")
+
+    def test_local_git_fetch_risk_covers_transport_commands(self):
+        for key in ("core.sshcommand", "core.gitproxy", "core.askpass", "credential.helper",
+                    "http.proxy", "http.https://github.com.proxy", "http.sslverify",
+                    "core.SSHCommand", "HTTP.SSLVerify", "REMOTE.origin.UploadPack"):
+            self.assertIsNotNone(local_git.FETCH_RISK_RE.match(key), key)
+        self.assertIsNone(local_git.FETCH_RISK_RE.match("core.fsmonitor"))
+        for key in ("core.worktree", "core.gitdir", "core.attributesFile", "CORE.EXCLUDESFILE"):
+            self.assertIsNotNone(local_git.REPO_LAYOUT_RISK_RE.match(key), key)
+        self.assertIsNone(local_git.REPO_LAYOUT_RISK_RE.match("core.fsmonitor"))
+
+    def test_local_git_trusted_lfs_cannot_bypass_fetch_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            marker = Path(tmp) / "executed"
+            subprocess.run(["git", "config", "core.sshCommand", "touch " + str(marker)], cwd=repo, check=True)
+            base = local_git.inspect(str(repo), fetch=False)
+            trusted = [{"realPath": base["realPath"], "dev": base["dev"], "ino": base["ino"]}]
+            info = local_git.inspect(str(repo), fetch=True, trusted_list=trusted)
+            self.assertEqual(info["error"], "fetch skipped: repo config")
+            self.assertFalse(marker.exists())
+            ok, message = local_git.run_action("push", str(repo))
+            self.assertFalse(ok)
+            self.assertIn("unsafe transport", message)
+
+    def test_traffic_board_bounds_and_isolates_responses(self):
+        class Resp:
+            status = 200
+            headers = {}
+
+            def __init__(self, body):
+                self.body = body
+
+            def read(self, n=-1):
+                return self.body[:n] if n >= 0 else self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Opener:
+            def __init__(self, body=b"{}"):
+                self.body = body
+
+            def open(self, req, timeout=30):
+                return Resp(self.body)
+
+        gh = traffic_board.GitHub("ghp_test")
+        with mock.patch.object(traffic_board.urllib.request, "build_opener", return_value=Opener(b"x" * (traffic_board.MAX_RESPONSE + 1))):
+            status, _, body = gh._send(mock.Mock())
+        self.assertEqual(status, 413)
+        self.assertIn(b"response too large", body)
+
+        redirect = traffic_board.urllib.error.HTTPError(
+            "https://api.github.com/user", 302, "Found", {}, io.BytesIO(b"moved"))
+        with mock.patch.object(traffic_board.urllib.request, "build_opener", return_value=mock.Mock(open=mock.Mock(side_effect=redirect))):
+            status, _, _ = gh._send(mock.Mock())
+        self.assertEqual(status, 302)
+
+    def test_traffic_board_image_signature_check(self):
+        self.assertEqual(traffic_board.image_kind(b"\x89PNG\r\n\x1a\nrest"), "png")
+        self.assertEqual(traffic_board.image_kind(b"\xff\xd8\xffrest"), "jpg")
+        self.assertEqual(traffic_board.image_kind(b"GIF89arest"), "gif")
+        self.assertEqual(traffic_board.image_kind(b"RIFFxxxxWEBPrest"), "webp")
+        self.assertEqual(traffic_board.image_kind(b"<svg onload=alert(1)>"), "")
+        self.assertFalse(traffic_board.SAFE_REPO_RE.match("../secret"))
+        self.assertFalse(traffic_board.REL_PATH_RE.match("../../etc/passwd"))
+        self.assertTrue(traffic_board.REL_PATH_RE.match("assets/preview.png"))
+
+    def test_traffic_board_csv_neutralizes_formulas(self):
+        data = {"repos": [{"name": "=cmd|' /C calc'!A0", "private": False, "stars": 1,
+                           "views": {"count": 1}, "clones": {"count": 0},
+                           "referrers": [{"referrer": "+SUM(1,1)", "count": 1}],
+                           "paths": [{"path": "@evil", "count": 1}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.csv"
+            traffic_board.export_data(data, path, "csv")
+            with path.open(encoding="utf-8") as handle:
+                rows = list(csv.reader(handle))
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            js = Path(tmp) / "out.json"
+            traffic_board.export_data(data, js, "json")
+            self.assertEqual(js.stat().st_mode & 0o077, 0)
+        self.assertTrue(rows[1][0].startswith("'="))
+        self.assertTrue(rows[1][5].startswith("'+"))
+        self.assertTrue(rows[1][6].startswith("'@"))
+        self.assertEqual(traffic_board.csv_cell("  \t=cmd"), "'  \t=cmd")
+        self.assertEqual(traffic_board.csv_cell("line\r\nbreak"), "line  break")
+
+    def test_traffic_board_public_report_omits_private_history(self):
+        public_history = [{"date": "2026-01-01", "views": 2, "clones": 1}]
+        all_history = [{"date": "2026-01-01", "views": 9, "clones": 4}]
+        snapshot = {
+            "ok": True,
+            "user": "alice",
+            "generated": "2026-01-02T03:04:05Z",
+            "window_days": 14,
+            "history": all_history,
+            "historyPublic": public_history,
+            "budget": {},
+            "repos": [
+                {"name": "public", "private": False, "stars": 1,
+                 "views": {"count": 1, "uniques": 1, "daily": []},
+                 "clones": {"count": 0, "uniques": 0, "daily": []},
+                 "referrers": [], "paths": []},
+                {"name": "secret", "private": True, "stars": 2,
+                 "views": {"count": 3, "uniques": 3, "daily": []},
+                 "clones": {"count": 0, "uniques": 0, "daily": []},
+                 "referrers": [], "paths": []},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+            public = traffic_board.panel_report(path)
+            self.assertEqual([r["name"] for r in public["repos"]], ["public"])
+            self.assertEqual(public["history"], public_history)
+            full = traffic_board.panel_report(path, include_private=True)
+            self.assertEqual([r["name"] for r in full["repos"]], ["public", "secret"])
+            self.assertEqual(full["history"], all_history)
+
+            snapshot["historyPublic"] = []
+            snapshot["user"] = '\"><img src=x onerror=alert(1)>'
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+            unsafe = traffic_board.panel_report(path)
+            self.assertEqual(unsafe["user"], "")
+            self.assertEqual(unsafe["history"], [])
+
+    def test_traffic_board_save_token_refuses_symlinked_config_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real"
+            real.mkdir()
+            link = root / "config"
+            link.symlink_to(real, target_is_directory=True)
+            with mock.patch.object(traffic_board, "CONFIG_DIR", link):
+                with self.assertRaises(SystemExit):
+                    traffic_board._save_token("ghp_secret")
+            self.assertFalse((real / "token").exists())
 
     def test_traffic_board_save_token_tightens_existing_file(self):
         with tempfile.TemporaryDirectory() as tmp:

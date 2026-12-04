@@ -939,7 +939,9 @@ def failed_logs(token, login, slug, number):
     if executable and Path(executable).exists():
         try:
             proc = subprocess.Popen(
-                [executable, "run", "view", str(identifier), "--repo", slug, "--log-failed"],
+                # GH_REPO (below) carries the slug so a private repo name never
+                # appears in /proc/<pid>/cmdline. Do not add --repo here.
+                [executable, "run", "view", str(identifier), "--log-failed"],
                 cwd=Path.home(),
                 env={
                     **os.environ,
